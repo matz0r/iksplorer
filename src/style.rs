@@ -16,6 +16,7 @@ pub const NEW_FOLDER: egui::ImageSource = egui::include_image!("../assets/icons/
 pub const TERMINAL: egui::ImageSource = egui::include_image!("../assets/icons/terminal.svg");
 pub const HIDDEN: egui::ImageSource = egui::include_image!("../assets/icons/hidden.svg");
 pub const SEARCH: egui::ImageSource = egui::include_image!("../assets/icons/search.svg");
+pub const PROPERTIES: egui::ImageSource = egui::include_image!("../assets/icons/properties.svg");
 pub const RUN: egui::ImageSource = egui::include_image!("../assets/icons/run.svg");
 pub const OPEN: egui::ImageSource = egui::include_image!("../assets/icons/open.svg");
 pub const COPY: egui::ImageSource = egui::include_image!("../assets/icons/copy.svg");
@@ -47,9 +48,10 @@ pub fn setup(ctx: &egui::Context) {
         style
             .text_styles
             .insert(TextStyle::Button, FontId::proportional(14.));
+        // Only used for window titles: kept small, for a slim title bar.
         style
             .text_styles
-            .insert(TextStyle::Heading, FontId::proportional(20.));
+            .insert(TextStyle::Heading, FontId::proportional(16.));
         style
             .text_styles
             .insert(TextStyle::Small, FontId::proportional(11.));
@@ -57,7 +59,8 @@ pub fn setup(ctx: &egui::Context) {
         spacing.item_spacing = vec2(6., 6.);
         spacing.button_padding = vec2(10., 4.);
         spacing.interact_size.y = 28.;
-        spacing.window_margin = egui::Margin::same(16);
+        // The title bar is the title plus this margin above and below it.
+        spacing.window_margin = egui::Margin::symmetric(16, 10);
         spacing.menu_margin = egui::Margin::same(10);
     });
     ctx.style_mut_of(Theme::Dark, |style| dark(&mut style.visuals));

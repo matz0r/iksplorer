@@ -638,6 +638,7 @@ dependencies = [
  "ahash",
  "egui",
  "enum-map",
+ "image",
  "itertools",
  "log",
  "mime_guess2",
@@ -1149,12 +1150,13 @@ dependencies = [
 
 [[package]]
 name = "iksplorer"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "chrono",
  "eframe",
  "egui_extras",
  "flate2",
+ "image",
  "semver",
  "tar",
  "ureq",
@@ -1172,6 +1174,8 @@ dependencies = [
  "num-traits",
  "png 0.18.1",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]

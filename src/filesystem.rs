@@ -54,9 +54,11 @@ pub fn entry(path: PathBuf, name: String) -> Entry {
     } else if is_program(&path) {
         "Program".into()
     } else {
-        path.extension()
-            .map(|ext| format!("{} file", ext.to_string_lossy().to_uppercase()))
-            .unwrap_or_else(|| "File".into())
+        crate::mime::description(&name).unwrap_or_else(|| {
+            path.extension()
+                .map(|ext| format!("{} file", ext.to_string_lossy().to_uppercase()))
+                .unwrap_or_else(|| "File".into())
+        })
     };
     Entry {
         path,
@@ -85,6 +87,48 @@ pub fn is_program(path: &Path) -> bool {
             .and_then(|mut f| f.read_exact(&mut start))
             .is_ok()
         && (start == *b"\x7fELF" || start.starts_with(b"#!"))
+}
+
+/// Permissions as `ls -l` shows them: "rwxr-xr-x", with s, S, t and T for
+/// setuid, setgid and sticky.
+pub fn mode_string(mode: u32) -> String {
+    let mut out = String::new();
+    for (shift, special, mark) in [(6, 0o4000, 's'), (3, 0o2000, 's'), (0, 0o1000, 't')] {
+        let bits = mode >> shift;
+        out.push(if bits & 4 != 0 { 'r' } else { '-' });
+        out.push(if bits & 2 != 0 { 'w' } else { '-' });
+        out.push(match (bits & 1 != 0, mode & special != 0) {
+            (true, true) => mark,
+            (false, true) => mark.to_ascii_uppercase(),
+            (true, false) => 'x',
+            (false, false) => '-',
+        });
+    }
+    out
+}
+
+/// The name for a user id, from /etc/passwd, or the number.
+pub fn user_name(uid: u32) -> String {
+    id_name("/etc/passwd", uid)
+}
+
+/// The name for a group id, from /etc/group, or the number.
+pub fn group_name(gid: u32) -> String {
+    id_name("/etc/group", gid)
+}
+
+/// "name:x:id:..." lines: the name whose third field is `id`.
+fn id_name(file: &str, id: u32) -> String {
+    fs::read_to_string(file)
+        .ok()
+        .and_then(|text| {
+            text.lines().find_map(|line| {
+                let mut fields = line.split(':');
+                let name = fields.next()?;
+                (fields.nth(1)?.parse() == Ok(id)).then(|| name.to_string())
+            })
+        })
+        .unwrap_or_else(|| id.to_string())
 }
 
 pub fn downloads(home: &Path) -> PathBuf {
@@ -224,6 +268,16 @@ pub fn size_label(size: Option<u64>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn permission_strings() {
+        assert_eq!(mode_string(0o755), "rwxr-xr-x");
+        assert_eq!(mode_string(0o640), "rw-r-----");
+        assert_eq!(mode_string(0o4755), "rwsr-xr-x");
+        assert_eq!(mode_string(0o1777), "rwxrwxrwt");
+        assert_eq!(mode_string(0o2644), "rw-r-Sr--");
+        assert_eq!(user_name(0), "root");
+    }
+
     #[test]
     fn programs_need_the_executable_bit_and_a_program_header() {
         use std::os::unix::fs::PermissionsExt;

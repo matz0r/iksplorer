@@ -11,12 +11,171 @@ const LEFT: f32 = 4.;
 /// Size of the area an icon is painted in.
 pub const ICON_SIZE: egui::Vec2 = egui::vec2(15., 12.);
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum Kind {
     Home,
-    Folder,
+    Folder(FolderIcon),
     Drive,
     File(FileType),
+}
+
+/// A folder's icon, chosen in its Properties: one of iksplorer's own, an
+/// icon of the system theme by name, or an image file.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FolderIcon {
+    Emblem(Emblem),
+    Theme(String),
+    File(std::path::PathBuf),
+}
+
+impl FolderIcon {
+    pub const PLAIN: FolderIcon = FolderIcon::Emblem(Emblem::Plain);
+
+    /// How the config file writes it, without spaces: "music",
+    /// "theme:folder-music", "file:/home/me/my%20icon.png".
+    pub fn spec(&self) -> String {
+        match self {
+            FolderIcon::Emblem(emblem) => emblem.name().into(),
+            FolderIcon::Theme(name) => format!("theme:{name}"),
+            FolderIcon::File(path) => format!(
+                "file:{}",
+                path.display()
+                    .to_string()
+                    .replace('%', "%25")
+                    .replace(' ', "%20")
+            ),
+        }
+    }
+
+    pub fn from_spec(spec: &str) -> Option<Self> {
+        if let Some(name) = spec.strip_prefix("theme:") {
+            (!name.is_empty()).then(|| FolderIcon::Theme(name.into()))
+        } else if let Some(path) = spec.strip_prefix("file:") {
+            let path = std::path::PathBuf::from(path.replace("%20", " ").replace("%25", "%"));
+            path.is_absolute().then_some(FolderIcon::File(path))
+        } else {
+            Emblem::from_name(spec).map(FolderIcon::Emblem)
+        }
+    }
+}
+
+/// A sign on the front of a folder icon, chosen in its Properties.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Emblem {
+    Plain,
+    Downloads,
+    Documents,
+    Pictures,
+    Music,
+    Videos,
+    Code,
+    Desktop,
+    Archive,
+    Star,
+    Heart,
+}
+
+impl Emblem {
+    pub const ALL: [Emblem; 11] = [
+        Emblem::Plain,
+        Emblem::Downloads,
+        Emblem::Documents,
+        Emblem::Pictures,
+        Emblem::Music,
+        Emblem::Videos,
+        Emblem::Code,
+        Emblem::Desktop,
+        Emblem::Archive,
+        Emblem::Star,
+        Emblem::Heart,
+    ];
+
+    /// Its name in the config file.
+    pub fn name(self) -> &'static str {
+        match self {
+            Emblem::Plain => "plain",
+            Emblem::Downloads => "downloads",
+            Emblem::Documents => "documents",
+            Emblem::Pictures => "pictures",
+            Emblem::Music => "music",
+            Emblem::Videos => "videos",
+            Emblem::Code => "code",
+            Emblem::Desktop => "desktop",
+            Emblem::Archive => "archive",
+            Emblem::Star => "star",
+            Emblem::Heart => "heart",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|e| e.name() == name)
+    }
+
+    /// For tooltips.
+    pub fn label(self) -> &'static str {
+        match self {
+            Emblem::Plain => "Plain folder",
+            Emblem::Downloads => "Downloads",
+            Emblem::Documents => "Documents",
+            Emblem::Pictures => "Pictures",
+            Emblem::Music => "Music",
+            Emblem::Videos => "Videos",
+            Emblem::Code => "Code",
+            Emblem::Desktop => "Desktop",
+            Emblem::Archive => "Archive",
+            Emblem::Star => "Star",
+            Emblem::Heart => "Heart",
+        }
+    }
+
+    fn image(self) -> Option<egui::ImageSource<'static>> {
+        Some(match self {
+            Emblem::Plain => return None,
+            Emblem::Downloads => egui::include_image!("../assets/icons/emblems/downloads.svg"),
+            Emblem::Documents => egui::include_image!("../assets/icons/emblems/documents.svg"),
+            Emblem::Pictures => egui::include_image!("../assets/icons/emblems/pictures.svg"),
+            Emblem::Music => egui::include_image!("../assets/icons/emblems/music.svg"),
+            Emblem::Videos => egui::include_image!("../assets/icons/emblems/videos.svg"),
+            Emblem::Code => egui::include_image!("../assets/icons/emblems/code.svg"),
+            Emblem::Desktop => egui::include_image!("../assets/icons/emblems/desktop.svg"),
+            Emblem::Archive => egui::include_image!("../assets/icons/emblems/archive.svg"),
+            Emblem::Star => egui::include_image!("../assets/icons/emblems/star.svg"),
+            Emblem::Heart => egui::include_image!("../assets/icons/emblems/heart.svg"),
+        })
+    }
+}
+
+/// A folder's icon, `size` points square. iksplorer's own show open or
+/// closed; a theme icon not found (yet) shows as a plain folder.
+pub fn paint_folder(ui: &egui::Ui, center: Pos2, size: f32, icon: &FolderIcon, open: bool) {
+    let rect = Rect::from_center_size(center, egui::Vec2::splat(size));
+    let file = match icon {
+        FolderIcon::Emblem(emblem) => return paint_emblem(ui, rect, *emblem, open),
+        FolderIcon::Theme(name) => crate::icons::lookup(name),
+        FolderIcon::File(path) => Some(path.as_path()),
+    };
+    match file {
+        // A little smaller: theme icons fill their whole box.
+        Some(path) => {
+            egui::Image::new(crate::icons::file_uri(path)).paint_at(ui, rect.shrink(size / 12.))
+        }
+        None => paint_emblem(ui, rect, Emblem::Plain, open),
+    }
+}
+
+fn paint_emblem(ui: &egui::Ui, rect: Rect, emblem: Emblem, open: bool) {
+    let size = rect.width();
+    // In their own colors, whatever the theme or selection.
+    egui::Image::new(if open { FOLDER_OPEN } else { FOLDER }).paint_at(ui, rect);
+    if let Some(image) = emblem.image() {
+        // Emblems sit on the front, which is lower when the folder is open.
+        let rect = if open {
+            rect.translate(egui::vec2(0., size / 24.))
+        } else {
+            rect
+        };
+        egui::Image::new(image).paint_at(ui, rect);
+    }
 }
 
 /// What a file holds, from its extension: picks its icon.
@@ -166,7 +325,7 @@ pub fn show(ui: &mut egui::Ui, row: &Row) -> Clicked {
         paint(
             ui,
             Rect::from_center_size(icon_area.center(), ICON_SIZE),
-            row.kind,
+            &row.kind,
             row.open,
             icon_color,
         );
@@ -191,7 +350,7 @@ pub fn show(ui: &mut egui::Ui, row: &Row) -> Clicked {
 pub fn icon(ui: &mut egui::Ui, kind: Kind) {
     let (rect, _) = ui.allocate_exact_size(ICON_SIZE, Sense::hover());
     let color = ui.visuals().text_color().gamma_multiply(0.85);
-    paint(ui, rect, kind, false, color);
+    paint(ui, rect, &kind, false, color);
 }
 
 /// A section title ("FAVORITES"), aligned with the rows' arrows.
@@ -224,18 +383,14 @@ const FOLDER: egui::ImageSource = egui::include_image!("../assets/icons/folder.s
 const FOLDER_OPEN: egui::ImageSource = egui::include_image!("../assets/icons/folder-open.svg");
 
 /// Paints `kind` inside `r` (ICON_SIZE); `open` shows a folder opened.
-fn paint(ui: &egui::Ui, r: Rect, kind: Kind, open: bool, color: Color32) {
+fn paint(ui: &egui::Ui, r: Rect, kind: &Kind, open: bool, color: Color32) {
     let painter = ui.painter();
     // As heavy as the folder drawings.
     let stroke = Stroke::new(1.6, color);
     match kind {
-        Kind::Folder => {
+        Kind::Folder(icon) => {
             // The drawing fills 18 × 14 of its 24 × 24 box.
-            // In their own colors, whatever the theme or selection.
-            egui::Image::new(if open { FOLDER_OPEN } else { FOLDER }).paint_at(
-                ui,
-                Rect::from_center_size(r.center(), egui::Vec2::splat(20.)),
-            );
+            paint_folder(ui, r.center(), 20., icon, open);
         }
         Kind::Home => {
             let (l, t, right, b) = (r.left() + 1., r.top() - 1., r.right() - 1., r.bottom());

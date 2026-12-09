@@ -12,13 +12,13 @@ Requires a recent stable Rust toolchain, a Linux graphical session (X11 or Wayla
 
 - Resizable left pane: Home and Downloads favorites followed by mounted devices. Favorites are shortcuts: clicking one opens that folder and shows it, selected, in the Devices tree, which scrolls to it.
 - Downloads honors `XDG_DOWNLOAD_DIR` in the user's XDG configuration.
-- Right pane: Name, Size, Type, Last modified; folders first, then files, alphabetically within each group. Files show an icon for their kind, from the extension: text, document, PDF, spreadsheet, presentation, image, video, audio, archive, code or other.
+- Right pane: Name, Size, Type, Last modified; the Type is the system's name for the file type, as in other file managers ("PNG image", "Rust source code", from the shared MIME database in `/usr/share/mime`), or "XYZ file" for types it doesn't know; folders first, then files, alphabetically within each group. Files show an icon for their kind, from the extension: text, document, PDF, spreadsheet, presentation, image, video, audio, archive, code or other.
 - Single-click a folder to navigate; the sidebar expands its ancestors and lists its subdirectories; clicking a folder that is already expanded opens it and collapses it. Click a sidebar icon to expand or collapse that folder without navigating; expanded folders show an open folder icon.
 - Double-click a file to open it with its default application. Programs (executable binaries, and executable scripts with a `#!` line) are run instead, in their own folder and without a terminal; their Type is "Program" and their context menu says **Run**. If a file has no application, or a program quits within a few seconds with an error, the status bar says so. Back, Forward and Up navigate directories.
 - Ctrl+L focuses the location bar; Enter opens an absolute path, relative path or `~/` path.
 - The toolbar has icon buttons: Back, Forward, Up and Refresh; **New folder** (Ctrl+Shift+N), which asks for a name and creates it in the current folder; and **Open terminal**, which starts `$TERMINAL` if set, otherwise the system default (`xdg-terminal-exec`, `x-terminal-emulator`) or the first common terminal found, in that folder.
 - Ctrl+H or the eye button toggles hidden files; F5 refreshes directory listings and mounted devices.
-- Right-click a file or folder for its menu: **Open**, **Cut** (Ctrl+X), **Copy** (Ctrl+C), **Paste** (Ctrl+V), for zip and tar archives (also .tar.gz, .tgz, .tar.bz2, .tar.xz, .tar.zst) **Extract to "name/"**, which unpacks it into a new folder next to it, and **Delete** (Del), which moves it to the trash (with `gio trash`), so it can be restored. Right-click empty space for Paste and New folder. Paste copies into the open folder, folders with everything in them, or moves what was cut (across drives it copies, then removes the original). A name that is taken gets a number, as "notes (2).txt". Copy and Cut also put the paths on the clipboard as text, and Ctrl+V pastes files copied in other file managers too. Pasting, extracting and deleting run in the background, shown in the status bar; what was pasted or extracted is selected when done.
+- Right-click a file or folder for its menu: **Open**, **Cut** (Ctrl+X), **Copy** (Ctrl+C), **Paste** (Ctrl+V), for zip and tar archives (also .tar.gz, .tgz, .tar.bz2, .tar.xz, .tar.zst) **Extract to "name/"**, which unpacks it into a new folder next to it, and **Delete** (Del), which moves it to the trash (with `gio trash`), so it can be restored. **Properties** at the bottom opens a window with the name, full path (selectable, to copy), type, size, created and modified dates and, for files, an **Executable** checkbox that turns the execute permission on (where reading is allowed, like `chmod +x`) or off. For folders it also offers an **Icon** with **Choose…**, which opens a picker: iksplorer's own folders (plain, or with a sign: downloads, documents, pictures, music, videos, code, desktop, archive, star, heart), every icon of your system icon theme (the desktop's theme with the ones it inherits from, by category: Places, Apps, Devices, File types, …, or searched by name), or **From file…** for a PNG, SVG or JPEG (with the `zenity` file dialog). **Default** goes back to the folder's default; the downloads folder has the downloads icon until you choose another. The choice shows in both panes and is saved in the config file (see Configuration). At the bottom are the Linux permissions: owner and group names, the `ls -l` and octal form ("rw-r--r--  (644)"), and Read, Write and Execute checkboxes for owner, group and others, which change them right away (for folders, Execute is "Open": entering the folder). Right-click empty space for Paste and New folder. Paste copies into the open folder, folders with everything in them, or moves what was cut (across drives it copies, then removes the original). A name that is taken gets a number, as "notes (2).txt". Copy and Cut also put the paths on the clipboard as text, and Ctrl+V pastes files copied in other file managers too. Pasting, extracting and deleting run in the background, shown in the status bar; what was pasted or extracted is selected when done.
 - The **search field** next to the location bar (Ctrl+F) searches the current folder and all its subfolders for files and folders whose names contain the text, ignoring case. Results appear as you type, shallowest first, with a Folder column showing where each one is; clicking a folder opens it, double-clicking a file opens it. Hidden entries are searched only while hidden files are shown; symbolic links and other file systems are not followed, and the search stops at 5000 matches. The x at the end of the field, Esc, or opening another folder clears it.
 - The pie-chart button opens **Disk usage**: a pie chart of how much space each entry of the current folder takes up, hidden ones included, with a legend of sizes and shares. Entries past the seven largest are grouped as "others". It scans in the background, follows you to other folders, and clicking a folder slice or legend row opens that folder. Other file systems (mounted drives) and symbolic links are not counted, and hard-linked files count once.
 - The window position and size, the left pane width and the file list's column widths (the same for every folder) are saved in `~/.local/share/iksplorer/app.ron` when iksplorer closes, and every 30 seconds. Wayland does not let applications place their windows, so there only the size is restored.
@@ -56,6 +56,28 @@ If there is a newer version, **Update to x.y.z** appears in the toolbar: it
 downloads that release, installs it and reopens at the same folder. Nothing is
 downloaded or installed without that click, and with the setting off no update
 check is made. `iksplorer --update` updates from the command line in any case.
+
+### Configuration
+
+Settings live in `~/.config/iksplorer/config` (`$XDG_CONFIG_HOME/iksplorer/config`),
+one `key = value` per line; you can edit it, and lines iksplorer doesn't know
+are kept:
+
+```
+update-check = yes
+update-last-check = 1796832010
+update-latest = 0.1.2
+folder-icon = music /home/me/Music
+folder-icon = theme:folder-videos /home/me/Videos
+folder-icon = file:/home/me/icons/my%20icon.png /home/me/Projects
+```
+
+A `folder-icon` is one of iksplorer's own by name, `theme:` and the name of
+a theme icon, or `file:` and an image's path (spaces written as `%20`),
+then the folder. The `update-*` lines are written by the installed copy (versions up to 0.1.2
+kept them in `~/.config/iksplorer/update`; that file is moved in on first
+start). Window size and position, theme, pane and column widths are saved
+separately by the UI library in `~/.local/share/iksplorer/app.ron`.
 
 ## Release
 

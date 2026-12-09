@@ -31,8 +31,8 @@ pub enum Msg {
     Failed(String),
 }
 
-/// Saved update state, in `<config dir>/iksplorer/update`. Only the installed
-/// copy reads and writes it.
+/// Saved update state, in the config file (see [`crate::config`]). Only the
+/// installed copy reads and writes it.
 #[derive(Default, PartialEq, Debug)]
 pub struct Settings {
     /// "Check for updates" toggle, off by default
@@ -43,23 +43,49 @@ pub struct Settings {
     pub latest: Option<semver::Version>,
 }
 
+const KEYS: [&str; 3] = ["update-check", "update-last-check", "update-latest"];
+
 impl Settings {
-    fn path() -> Option<PathBuf> {
-        std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-            .map(|d| d.join("iksplorer").join("update"))
+    /// Where versions up to 0.1.2 kept these settings, on their own.
+    fn old_file() -> Option<PathBuf> {
+        crate::config::file().map(|f| f.with_file_name("update"))
     }
 
+    /// Reads the settings; moves them from the old `update` file into the
+    /// config file on first use.
     pub fn load() -> Self {
-        Self::path()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .map(|s| Self::parse(&s))
-            .unwrap_or_default()
+        let text = crate::config::read();
+        if KEYS
+            .iter()
+            .any(|k| crate::config::value(&text, k).is_some())
+        {
+            return Self::parse(&text);
+        }
+        let Some(old) = Self::old_file().and_then(|f| std::fs::read_to_string(f).ok()) else {
+            return Self::default();
+        };
+        let settings = Self::parse_old(&old);
+        if crate::config::write(&KEYS, settings.lines()).is_ok()
+            && let Some(file) = Self::old_file()
+        {
+            let _ = std::fs::remove_file(file);
+        }
+        settings
     }
 
     fn parse(text: &str) -> Self {
+        use crate::config::value;
+        Self {
+            check: value(text, "update-check") == Some("yes"),
+            last_check: value(text, "update-last-check")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0),
+            latest: value(text, "update-latest").and_then(|v| semver::Version::parse(v).ok()),
+        }
+    }
+
+    /// The old file: "check=1", "last_check=…", "latest=…".
+    fn parse_old(text: &str) -> Self {
         let mut settings = Self::default();
         for (key, value) in text.lines().filter_map(|l| l.split_once('=')) {
             match key.trim() {
@@ -72,25 +98,20 @@ impl Settings {
         settings
     }
 
-    fn format(&self) -> String {
-        format!(
-            "check={}\nlast_check={}\nlatest={}\n",
-            self.check as u8,
-            self.last_check,
-            self.latest
-                .as_ref()
-                .map_or(String::new(), ToString::to_string)
-        )
+    fn lines(&self) -> Vec<String> {
+        let mut lines = vec![
+            format!("update-check = {}", if self.check { "yes" } else { "no" }),
+            format!("update-last-check = {}", self.last_check),
+        ];
+        if let Some(latest) = &self.latest {
+            lines.push(format!("update-latest = {latest}"));
+        }
+        lines
     }
 
     pub fn save(&self) {
-        let Some(path) = Self::path() else {
-            return;
-        };
-        let result = std::fs::create_dir_all(path.parent().expect("path has a parent"))
-            .and_then(|()| std::fs::write(&path, self.format()));
-        if let Err(e) = result {
-            eprintln!("iksplorer: can't save {}: {e}", path.display());
+        if let Err(e) = crate::config::write(&KEYS, self.lines()) {
+            eprintln!("iksplorer: {e}");
         }
     }
 
@@ -354,9 +375,20 @@ mod tests {
             last_check: 1_700_000_000,
             latest: Some(semver::Version::new(9, 1, 0)),
         };
-        assert_eq!(Settings::parse(&settings.format()), settings);
+        assert_eq!(Settings::parse(&settings.lines().join("\n")), settings);
         assert_eq!(Settings::parse(""), Settings::default());
-        assert_eq!(Settings::parse("check=0\nlatest=\n"), Settings::default());
+        assert_eq!(
+            Settings::parse("update-check = no\nupdate-latest =\n"),
+            Settings::default()
+        );
+        assert_eq!(
+            Settings::parse_old("check=1\nlast_check=1700000000\nlatest=0.1.2\n"),
+            Settings {
+                check: true,
+                last_check: 1_700_000_000,
+                latest: Some(semver::Version::new(0, 1, 2)),
+            }
+        );
     }
 
     /// Talks to GitHub: `cargo test -- --ignored`. Installs nothing.

@@ -1,6 +1,9 @@
+mod config;
 mod fileops;
 mod filesystem;
+mod icons;
 mod install;
+mod mime;
 mod search;
 mod style;
 mod terminal;
@@ -26,6 +29,79 @@ struct Loaded {
     path: PathBuf,
     generation: u64,
     result: Listing,
+}
+
+/// The icon picker of a folder's Properties.
+struct IconPicker {
+    folder: PathBuf,
+    /// 0: iksplorer's own, then the theme's categories.
+    category: usize,
+    search: String,
+    /// A running "From file…" dialog: the chosen file, or None if cancelled.
+    browse: Option<mpsc::Receiver<Result<Option<PathBuf>, String>>>,
+    error: Option<String>,
+}
+
+/// What a folder icon is, for people: "Theme icon folder-music".
+fn icon_label(icon: &tree::FolderIcon) -> String {
+    match icon {
+        tree::FolderIcon::Emblem(emblem) => emblem.label().into(),
+        tree::FolderIcon::Theme(name) => format!("Theme icon {name}"),
+        tree::FolderIcon::File(path) => path.display().to_string(),
+    }
+}
+
+/// An icon in the picker's grid.
+#[derive(Clone, Copy)]
+enum PickerItem {
+    Emblem(tree::Emblem),
+    Theme(&'static icons::Icon),
+}
+
+impl PickerItem {
+    fn icon(self) -> tree::FolderIcon {
+        match self {
+            PickerItem::Emblem(emblem) => tree::FolderIcon::Emblem(emblem),
+            PickerItem::Theme(icon) => tree::FolderIcon::Theme(icon.name.clone()),
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            PickerItem::Emblem(emblem) => emblem.label(),
+            PickerItem::Theme(icon) => &icon.name,
+        }
+    }
+}
+
+/// Asks for an image file with the desktop's file dialog (zenity).
+fn browse_for_image(ctx: &egui::Context) -> mpsc::Receiver<Result<Option<PathBuf>, String>> {
+    let (tx, rx) = mpsc::channel();
+    let ctx = ctx.clone();
+    thread::spawn(move || {
+        let result = std::process::Command::new("zenity")
+            .args([
+                "--file-selection",
+                "--title=Choose an icon",
+                "--file-filter=Images | *.png *.svg *.jpg *.jpeg *.PNG *.SVG *.JPG *.JPEG",
+                "--file-filter=All files | *",
+            ])
+            .output()
+            .map_err(|e| format!("Can't open the file dialog (zenity): {e}"))
+            .map(|output| {
+                let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                (output.status.success() && !path.is_empty()).then(|| PathBuf::from(path))
+            });
+        let _ = tx.send(result);
+        ctx.request_repaint();
+    });
+    rx
+}
+
+/// The Properties window: which entry, and the last error changing it.
+struct Properties {
+    path: PathBuf,
+    error: Option<String>,
 }
 
 /// The New folder dialog: the name typed so far and the last error.
@@ -62,6 +138,10 @@ struct Explorer {
     updating: bool,
     update_rx: Option<mpsc::Receiver<update::Msg>>,
     new_folder: Option<NewFolder>,
+    properties: Option<Properties>,
+    picker: Option<IconPicker>,
+    /// Icons of folders: chosen ones, saved in the config file.
+    folder_icons: config::FolderIcons,
     /// The Disk usage window and its scan, while it is open.
     usage: Option<usage::Scan>,
     /// Scroll the tree to the open folder once its row is shown.
@@ -105,7 +185,7 @@ impl Explorer {
             cache: HashMap::new(),
             pending: HashSet::new(),
             expanded: HashSet::new(),
-            history: vec![home],
+            history: vec![home.clone()],
             history_index: 0,
             selected: None,
             hidden: false,
@@ -120,6 +200,9 @@ impl Explorer {
             updating: false,
             update_rx: None,
             new_folder: None,
+            properties: None,
+            picker: None,
+            folder_icons: config::FolderIcons::load(filesystem::downloads(&home)),
             usage: None,
             reveal: true,
             search_text: String::new(),
@@ -318,6 +401,365 @@ impl Explorer {
             });
         if !open {
             self.error = None;
+        }
+    }
+
+    /// Details of a file or folder: name and path, type, size, dates, an
+    /// Executable switch for files, and owner, group and permissions. Read again every frame, so it stays true.
+    fn properties_window(&mut self, ctx: &egui::Context) {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let Some(properties) = &mut self.properties else {
+            return;
+        };
+        let path = properties.path.clone();
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        let meta = std::fs::symlink_metadata(&path);
+        let target = std::fs::metadata(&path).ok();
+        let mut open = true;
+        let mut changed = false;
+        let mut open_picker = false;
+        egui::Window::new(format!("{name} – Properties"))
+            .id(egui::Id::unique("properties"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .pivot(egui::Align2::CENTER_CENTER)
+            .default_pos(ctx.content_rect().center())
+            .show(ctx, |ui| {
+                ui.set_min_width(480.);
+                let Ok(meta) = &meta else {
+                    ui.colored_label(ui.visuals().error_fg_color, "This no longer exists.");
+                    return;
+                };
+                let entry = filesystem::entry(path.clone(), name.clone());
+                let date = |time: std::io::Result<std::time::SystemTime>| {
+                    time.map(|t| {
+                        DateTime::<Local>::from(t)
+                            .format("%Y-%m-%d %H:%M:%S")
+                            .to_string()
+                    })
+                    .unwrap_or_else(|_| "Unknown".into())
+                };
+                let info = target.as_ref().unwrap_or(meta);
+                let mode = info.permissions().mode();
+                let mut new_mode = None;
+                // Checkboxes with a visible box on the window background.
+                let visuals = ui.visuals_mut();
+                visuals.widgets.inactive.bg_fill = visuals.extreme_bg_color;
+                visuals.widgets.inactive.bg_stroke =
+                    egui::Stroke::new(1., visuals.weak_text_color());
+                egui::Grid::new("properties-grid")
+                    .num_columns(2)
+                    .spacing([16., 8.])
+                    .show(ui, |ui| {
+                        ui.weak("Name");
+                        ui.strong(&name);
+                        ui.end_row();
+                        ui.weak("Location");
+                        // Selectable, to copy it.
+                        ui.add(egui::Label::new(path.display().to_string()).wrap());
+                        ui.end_row();
+                        ui.weak("Type");
+                        ui.label(&entry.kind);
+                        ui.end_row();
+                        if info.is_dir() {
+                            ui.weak("Icon");
+                            let current = self.folder_icons.get(&path);
+                            ui.horizontal(|ui| {
+                                let (rect, _) = ui.allocate_exact_size(
+                                    egui::Vec2::splat(34.),
+                                    egui::Sense::hover(),
+                                );
+                                tree::paint_folder(ui, rect.center(), 32., &current, false);
+                                if ui.button("Choose…").clicked() {
+                                    open_picker = true;
+                                }
+                                ui.weak(icon_label(&current));
+                            });
+                            ui.end_row();
+                        }
+                        if info.is_file() {
+                            ui.weak("Size");
+                            let bytes = info.len();
+                            ui.label(format!(
+                                "{} ({} bytes)",
+                                filesystem::size_label(Some(bytes)),
+                                group_digits(bytes)
+                            ));
+                            ui.end_row();
+                        }
+                        ui.weak("Created");
+                        ui.label(date(info.created()));
+                        ui.end_row();
+                        ui.weak("Modified");
+                        ui.label(date(info.modified()));
+                        ui.end_row();
+                        if info.is_file() {
+                            ui.weak("Program");
+                            let mut executable = mode & 0o111 != 0;
+                            if ui
+                                .checkbox(&mut executable, "Executable")
+                                .on_hover_text("Allow running this file as a program")
+                                .changed()
+                            {
+                                // Like chmod +x: execute where reading is
+                                // allowed; off for everyone when cleared.
+                                new_mode = Some(if executable {
+                                    mode | (mode & 0o444) >> 2
+                                } else {
+                                    mode & !0o111
+                                });
+                            }
+                            ui.end_row();
+                        }
+                    });
+
+                ui.add_space(6.);
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.strong("Permissions");
+                    ui.weak(format!(
+                        "{}  ({:o})",
+                        filesystem::mode_string(mode),
+                        mode & 0o7777
+                    ));
+                });
+                ui.add_space(2.);
+                let execute = if info.is_dir() { "Open" } else { "Execute" };
+                egui::Grid::new("permissions-grid")
+                    .num_columns(4)
+                    .spacing([20., 6.])
+                    .show(ui, |ui| {
+                        ui.label("");
+                        for title in ["Read", "Write", execute] {
+                            ui.weak(title);
+                        }
+                        ui.end_row();
+                        let owner = format!("Owner ({})", filesystem::user_name(meta.uid()));
+                        let group = format!("Group ({})", filesystem::group_name(meta.gid()));
+                        for (who, shift) in [(owner, 6), (group, 3), ("Others".into(), 0)] {
+                            ui.label(who);
+                            for bit in [4, 2, 1] {
+                                let flag = bit << shift;
+                                let mut on = mode & flag != 0;
+                                if ui.checkbox(&mut on, "").changed() {
+                                    new_mode = Some(mode ^ flag);
+                                }
+                            }
+                            ui.end_row();
+                        }
+                    });
+                if let Some(mode) = new_mode {
+                    properties.error =
+                        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))
+                            .err()
+                            .map(|e| format!("Can't change this: {e}"));
+                    changed = true;
+                }
+                if let Some(error) = &properties.error {
+                    ui.colored_label(ui.visuals().error_fg_color, error);
+                }
+            });
+        if changed {
+            // The Type may now be "Program", or no longer.
+            self.refresh();
+        }
+        if open_picker {
+            self.picker = Some(IconPicker {
+                folder: path.clone(),
+                category: 0,
+                search: String::new(),
+                browse: None,
+                error: None,
+            });
+        }
+        // Esc closes the icon picker first.
+        let escape = self.picker.is_none() && ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        if !open || escape {
+            self.properties = None;
+        }
+    }
+
+    /// Chooses a folder's icon: iksplorer's own, one of the system theme's
+    /// (by category, or searched by name), or an image file.
+    fn picker_window(&mut self, ctx: &egui::Context) {
+        let Some(picker) = &mut self.picker else {
+            return;
+        };
+        let mut chosen: Option<tree::FolderIcon> = None;
+        if let Some(rx) = &picker.browse
+            && let Ok(result) = rx.try_recv()
+        {
+            picker.browse = None;
+            match result {
+                Ok(Some(path)) => chosen = Some(tree::FolderIcon::File(path)),
+                Ok(None) => {}
+                Err(error) => picker.error = Some(error),
+            }
+        }
+        let current = self.folder_icons.get(&picker.folder);
+        let default = self.folder_icons.default_for(&picker.folder);
+        let name = picker
+            .folder
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| picker.folder.display().to_string());
+        let index = icons::index();
+        let mut open = true;
+        egui::Window::new(format!("Icon for {name}"))
+            .id(egui::Id::unique("icon-picker"))
+            .open(&mut open)
+            .collapsible(false)
+            .default_size([660., 460.])
+            .pivot(egui::Align2::CENTER_CENTER)
+            .default_pos(ctx.content_rect().center())
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    style::search_field(ui, &mut picker.search, 220.);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add_enabled(picker.browse.is_none(), egui::Button::new("From file…"))
+                            .on_hover_text("An image file: PNG, SVG or JPEG")
+                            .clicked()
+                        {
+                            picker.browse = Some(browse_for_image(ui.ctx()));
+                        }
+                        if ui
+                            .add_enabled(current != default, egui::Button::new("Default"))
+                            .on_hover_text(icon_label(&default))
+                            .clicked()
+                        {
+                            chosen = Some(default.clone());
+                        }
+                    });
+                });
+                if let Some(error) = &picker.error {
+                    ui.colored_label(ui.visuals().error_fg_color, error);
+                }
+                ui.separator();
+                let search = picker.search.trim().to_lowercase();
+                ui.horizontal_top(|ui| {
+                    // Categories, unless searching (then: everything).
+                    ui.vertical(|ui| {
+                        ui.set_width(130.);
+                        ui.add_enabled_ui(search.is_empty(), |ui| {
+                            egui::ScrollArea::vertical()
+                                .id_salt("picker-categories")
+                                .show(ui, |ui| {
+                                    if let Some(index) = index {
+                                        ui.weak(&index.theme).on_hover_text("Your icon theme");
+                                    }
+                                    if ui
+                                        .selectable_label(picker.category == 0, "iksplorer")
+                                        .clicked()
+                                    {
+                                        picker.category = 0;
+                                    }
+                                    for (i, (label, icons)) in
+                                        index.iter().flat_map(|x| &x.categories).enumerate()
+                                    {
+                                        if ui
+                                            .selectable_label(picker.category == i + 1, label)
+                                            .on_hover_text(format!("{} icons", icons.len()))
+                                            .clicked()
+                                        {
+                                            picker.category = i + 1;
+                                        }
+                                    }
+                                    if index.is_none() {
+                                        ui.horizontal(|ui| {
+                                            ui.spinner();
+                                            ui.weak("Reading theme…");
+                                        });
+                                    }
+                                });
+                        });
+                    });
+                    ui.separator();
+                    let mut items: Vec<PickerItem> = Vec::new();
+                    let emblems = tree::Emblem::ALL.into_iter().map(PickerItem::Emblem);
+                    let theme = index.iter().flat_map(|x| &x.categories);
+                    if search.is_empty() {
+                        if picker.category == 0 {
+                            items.extend(emblems);
+                        } else if let Some((_, icons)) = theme.clone().nth(picker.category - 1) {
+                            items.extend(icons.iter().map(PickerItem::Theme));
+                        }
+                    } else {
+                        items
+                            .extend(emblems.filter(|e| e.label().to_lowercase().contains(&search)));
+                        let mut seen = std::collections::HashSet::new();
+                        for (_, icons) in theme {
+                            items.extend(
+                                icons
+                                    .iter()
+                                    .filter(|i| i.name.contains(&search) && seen.insert(&i.name))
+                                    .map(PickerItem::Theme),
+                            );
+                        }
+                    }
+                    ui.vertical(|ui| {
+                        if items.is_empty() {
+                            ui.weak("No icons.");
+                            return;
+                        }
+                        let cell = 64.;
+                        let columns = ((ui.available_width() / cell).floor() as usize).max(1);
+                        let rows = items.len().div_ceil(columns);
+                        egui::ScrollArea::vertical()
+                            .id_salt(("picker-grid", picker.category, search.clone()))
+                            .auto_shrink(false)
+                            .show_rows(ui, cell, rows, |ui, range| {
+                                ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+                                for row in range {
+                                    ui.horizontal(|ui| {
+                                        for item in items.iter().skip(row * columns).take(columns) {
+                                            let (rect, response) = ui.allocate_exact_size(
+                                                egui::Vec2::splat(cell),
+                                                egui::Sense::click(),
+                                            );
+                                            let icon = item.icon();
+                                            let visuals = ui.visuals();
+                                            let fill = if icon == current {
+                                                visuals.selection.bg_fill
+                                            } else if response.hovered() {
+                                                visuals.widgets.hovered.bg_fill
+                                            } else {
+                                                egui::Color32::TRANSPARENT
+                                            };
+                                            ui.painter().rect_filled(rect.shrink(2.), 6., fill);
+                                            tree::paint_folder(
+                                                ui,
+                                                rect.center(),
+                                                44.,
+                                                &icon,
+                                                false,
+                                            );
+                                            if response.on_hover_text(item.label()).clicked() {
+                                                chosen = Some(icon);
+                                            }
+                                        }
+                                    });
+                                }
+                            });
+                    });
+                });
+            });
+        if let Some(icon) = chosen {
+            let folder = picker.folder.clone();
+            match self.folder_icons.set(&folder, icon) {
+                Ok(()) => self.picker = None,
+                Err(error) => {
+                    if let Some(picker) = &mut self.picker {
+                        picker.error = Some(error);
+                    }
+                }
+            }
+        } else if !open || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.picker = None;
         }
     }
 
@@ -584,7 +1026,7 @@ impl Explorer {
                         ui,
                         &entry.path,
                         &entry.name,
-                        tree::Kind::Folder,
+                        tree::Kind::Folder(self.folder_icons.get(&entry.path)),
                         depth + 1,
                         ancestors_last,
                         i + 1 == folders.len(),
@@ -641,6 +1083,9 @@ impl Explorer {
             Some(Action::Cut(path)) => self.copy(ctx, vec![path], true),
             Some(Action::Paste) => self.paste(ctx, self.clipboard.clone()),
             Some(Action::Delete(path)) => self.delete(ctx, vec![path]),
+            Some(Action::Properties(path)) => {
+                self.properties = Some(Properties { path, error: None })
+            }
             Some(Action::Extract(path)) => self.extract(ctx, path),
             Some(Action::NewFolder) => self.new_folder = Some(NewFolder::default()),
             None => {}
@@ -855,6 +1300,9 @@ impl eframe::App for Explorer {
         self.error_window(&ctx);
         self.new_folder_window(&ctx);
         self.usage_window(&ctx);
+        self.properties_window(&ctx);
+        self.picker_window(&ctx);
+        icons::load(&ctx);
         self.poll_jobs();
         self.clipboard_keys(&ctx);
         if ctx.input(|i| i.modifiers.command && i.modifiers.shift && i.key_pressed(egui::Key::N)) {
@@ -956,7 +1404,12 @@ impl eframe::App for Explorer {
                         ui.add_space(12.);
                         tree::heading(ui, "FAVORITES");
                         self.favorite(ui, &self.home.clone(), "Home", tree::Kind::Home);
-                        self.favorite(ui, &self.downloads.clone(), "Downloads", tree::Kind::Folder);
+                        self.favorite(
+                            ui,
+                            &self.downloads.clone(),
+                            "Downloads",
+                            tree::Kind::Folder(self.folder_icons.get(&self.downloads)),
+                        );
                         ui.add_space(16.);
                         tree::heading(ui, "DEVICES");
                         for device in self.devices.clone() {
@@ -987,6 +1440,7 @@ impl eframe::App for Explorer {
                     &self.selected,
                     Some(&search.dir),
                     !self.clipboard.is_empty(),
+                    &self.folder_icons,
                 );
                 self.table_clicked(&ctx, clicked);
                 return;
@@ -1014,6 +1468,7 @@ impl eframe::App for Explorer {
                         &self.selected,
                         None,
                         !self.clipboard.is_empty(),
+                        &self.folder_icons,
                     );
                     self.table_clicked(&ctx, clicked);
                 }
@@ -1037,6 +1492,7 @@ enum Action {
     Cut(PathBuf),
     Paste,
     Delete(PathBuf),
+    Properties(PathBuf),
     Extract(PathBuf),
     NewFolder,
 }
@@ -1095,6 +1551,11 @@ fn entry_menu(ui: &mut egui::Ui, entry: &Entry, can_paste: bool, clicked: &mut T
         clicked.action = Some(Action::Delete(path()));
         ui.close();
     }
+    ui.separator();
+    if menu_item(ui, style::PROPERTIES, "Properties", "").clicked() {
+        clicked.action = Some(Action::Properties(path()));
+        ui.close();
+    }
 }
 
 fn paste_button(ui: &mut egui::Ui, can_paste: bool, clicked: &mut TableClick) {
@@ -1119,6 +1580,7 @@ fn file_table(
     selected: &Option<PathBuf>,
     root: Option<&Path>,
     can_paste: bool,
+    folder_icons: &config::FolderIcons,
 ) -> TableClick {
     let mut clicked = TableClick::default();
     // Behind the rows: a click on empty space clears the selection, a right
@@ -1161,7 +1623,7 @@ fn file_table(
     }
     table
         .column(Column::initial(90.).at_least(65.))
-        .column(Column::initial(140.).at_least(90.))
+        .column(Column::initial(200.).at_least(90.).clip(true))
         .column(Column::initial(170.).at_least(150.))
         .header(28., |mut header| {
             for (title, right) in columns {
@@ -1183,7 +1645,7 @@ fn file_table(
                     tree::icon(
                         ui,
                         if entry.directory {
-                            tree::Kind::Folder
+                            tree::Kind::Folder(folder_icons.get(&entry.path))
                         } else {
                             tree::Kind::File(tree::FileType::of(&entry.path))
                         },
@@ -1240,6 +1702,19 @@ fn file_table(
             });
         });
     clicked
+}
+
+/// 1234567 → "1,234,567".
+fn group_digits(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// Lays out `add` against the right edge of a table cell, clear of the next
@@ -1362,6 +1837,12 @@ mod tests {
         app.refresh();
         assert_eq!(app.generation, 1);
         assert!(app.pending.is_empty());
+    }
+    #[test]
+    fn digit_groups() {
+        assert_eq!(group_digits(7), "7");
+        assert_eq!(group_digits(1234), "1,234");
+        assert_eq!(group_digits(33886448), "33,886,448");
     }
     #[test]
     fn window_icon_decodes() {
