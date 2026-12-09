@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <rect x="8" y="8" width="240" height="240" rx="48" fill="#1f2933"/>
+  <!-- Folder: back with its tab, then the front -->
+  <path d="M40 76a12 12 0 0 1 12-12h46l16 18h90a12 12 0 0 1 12 12v98a12 12 0 0 1-12 12H52a12 12 0 0 1-12-12z" fill="#f2b33d"/>
+  <rect x="40" y="96" width="176" height="108" rx="12" fill="#ffd166"/>
+  <!-- "xD" drawn as strokes, so it needs no font -->
+  <g fill="none" stroke="#1f2933" stroke-width="15" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M70 136l38 46M108 136l-38 46"/>
+    <path d="M132 118h22a32 32 0 0 1 0 64h-22z"/>
+  </g>
+</svg>

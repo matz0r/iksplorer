@@ -1,0 +1,23 @@
+[package]
+name = "iksplorer"
+version = "0.1.0"
+edition = "2024"
+description = "A two-pane Linux file explorer"
+
+[dependencies]
+eframe = { version = "0.37", default-features = false, features = ["default_fonts", "glow", "x11", "wayland", "persistence"] }
+# serde: column widths of the file list are saved with the window state
+# svg: toolbar icons
+egui_extras = { version = "0.37", features = ["serde", "svg"] }
+chrono = "0.4"
+semver = "1"
+# Update check and download from GitHub releases (installed copy only).
+# rustls with bundled roots: no OpenSSL needed at runtime.
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+# Unpacks the .tar.gz release for the update
+flate2 = { version = "1.1.10", default-features = false, features = ["rust_backend"] }
+tar = { version = "0.4.46", default-features = false }
+
+[profile.release]
+lto = true
+strip = "debuginfo"
