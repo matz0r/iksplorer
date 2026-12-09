@@ -23,38 +23,7 @@ pub fn read_directory(path: &Path, hidden: bool) -> io::Result<Vec<Entry>> {
         if !hidden && name.starts_with('.') {
             continue;
         }
-        let path = item.path();
-        let link_metadata = fs::symlink_metadata(&path).ok();
-        let is_link = link_metadata.as_ref().is_some_and(|m| m.is_symlink());
-        let metadata = fs::metadata(&path).ok();
-        let directory = metadata.as_ref().is_some_and(|m| m.is_dir());
-        let kind = if directory {
-            if is_link { "Folder (link)" } else { "Folder" }.into()
-        } else if is_link {
-            if metadata.is_some() {
-                "Symbolic link"
-            } else {
-                "Broken symbolic link"
-            }
-            .into()
-        } else if metadata.as_ref().is_some_and(|m| !m.is_file()) {
-            "Special file".into()
-        } else {
-            path.extension()
-                .map(|ext| format!("{} file", ext.to_string_lossy().to_uppercase()))
-                .unwrap_or_else(|| "File".into())
-        };
-        entries.push(Entry {
-            path,
-            name,
-            directory,
-            size: metadata.as_ref().filter(|m| m.is_file()).map(|m| m.len()),
-            modified: metadata
-                .as_ref()
-                .or(link_metadata.as_ref())
-                .and_then(|m| m.modified().ok()),
-            kind,
-        });
+        entries.push(entry(item.path(), name));
     }
     entries.sort_by(|a, b| {
         b.directory
@@ -63,6 +32,59 @@ pub fn read_directory(path: &Path, hidden: bool) -> io::Result<Vec<Entry>> {
             .then_with(|| a.path.cmp(&b.path))
     });
     Ok(entries)
+}
+
+/// An entry's details: what it is, its size and when it changed.
+pub fn entry(path: PathBuf, name: String) -> Entry {
+    let link_metadata = fs::symlink_metadata(&path).ok();
+    let is_link = link_metadata.as_ref().is_some_and(|m| m.is_symlink());
+    let metadata = fs::metadata(&path).ok();
+    let directory = metadata.as_ref().is_some_and(|m| m.is_dir());
+    let kind = if directory {
+        if is_link { "Folder (link)" } else { "Folder" }.into()
+    } else if is_link {
+        if metadata.is_some() {
+            "Symbolic link"
+        } else {
+            "Broken symbolic link"
+        }
+        .into()
+    } else if metadata.as_ref().is_some_and(|m| !m.is_file()) {
+        "Special file".into()
+    } else if is_program(&path) {
+        "Program".into()
+    } else {
+        path.extension()
+            .map(|ext| format!("{} file", ext.to_string_lossy().to_uppercase()))
+            .unwrap_or_else(|| "File".into())
+    };
+    Entry {
+        path,
+        name,
+        directory,
+        size: metadata.as_ref().filter(|m| m.is_file()).map(|m| m.len()),
+        modified: metadata
+            .as_ref()
+            .or(link_metadata.as_ref())
+            .and_then(|m| m.modified().ok()),
+        kind,
+    }
+}
+
+/// An executable file that is a program: a binary (ELF) or a script with a
+/// "#!" line. Other files marked executable, as everything on some drives
+/// is, are opened like any file.
+pub fn is_program(path: &Path) -> bool {
+    use std::io::Read;
+    use std::os::unix::fs::PermissionsExt;
+    let executable =
+        fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
+    let mut start = [0; 4];
+    executable
+        && fs::File::open(path)
+            .and_then(|mut f| f.read_exact(&mut start))
+            .is_ok()
+        && (start == *b"\x7fELF" || start.starts_with(b"#!"))
 }
 
 pub fn downloads(home: &Path) -> PathBuf {
@@ -202,6 +224,28 @@ pub fn size_label(size: Option<u64>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn programs_need_the_executable_bit_and_a_program_header() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = env::temp_dir().join(format!("iksplorer-programs-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str, content: &[u8], mode| {
+            let path = dir.join(name);
+            fs::write(&path, content).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+            path
+        };
+        let script = file("run.sh", b"#!/bin/sh\necho hi\n", 0o755);
+        let binary = file("tool", b"\x7fELF\x02\x01", 0o755);
+        let text = file("notes.txt", b"just text", 0o755);
+        let plain = file("plain.sh", b"#!/bin/sh\n", 0o644);
+        assert!(is_program(&script));
+        assert!(is_program(&binary));
+        assert!(!is_program(&text));
+        assert!(!is_program(&plain));
+        assert_eq!(entry(binary, "tool".into()).kind, "Program");
+        fs::remove_dir_all(&dir).unwrap();
+    }
     #[test]
     fn directory_order_hidden_files_and_links() {
         let root = env::temp_dir().join(format!("iksplorer-test-{}", std::process::id()));

@@ -1,5 +1,7 @@
+mod fileops;
 mod filesystem;
 mod install;
+mod search;
 mod style;
 mod terminal;
 mod tree;
@@ -18,6 +20,8 @@ use std::{
 };
 
 type Listing = Result<Vec<Entry>, String>;
+/// What a paste or extraction made, or why it failed.
+type JobResult = Result<Vec<PathBuf>, String>;
 struct Loaded {
     path: PathBuf,
     generation: u64,
@@ -60,6 +64,22 @@ struct Explorer {
     new_folder: Option<NewFolder>,
     /// The Disk usage window and its scan, while it is open.
     usage: Option<usage::Scan>,
+    /// Scroll the tree to the open folder once its row is shown.
+    reveal: bool,
+    /// The search field's text; a search runs while it isn't blank.
+    search_text: String,
+    search: Option<search::Search>,
+    /// Files and folders copied or cut, for Paste.
+    clipboard: Vec<PathBuf>,
+    /// The clipboard was cut: Paste moves instead of copying.
+    cut: bool,
+    /// Running pastes and extractions: what they do, and their result (the
+    /// new paths).
+    jobs: Vec<(String, mpsc::Receiver<JobResult>)>,
+    /// Errors from programs started in the background (opening a file,
+    /// running a program).
+    errors_tx: mpsc::Sender<String>,
+    errors_rx: mpsc::Receiver<String>,
 }
 
 impl Explorer {
@@ -68,6 +88,7 @@ impl Explorer {
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/"));
         let (tx, rx) = mpsc::channel();
+        let (errors_tx, errors_rx) = mpsc::channel();
         let update_eligible = update::eligible();
         // A downloaded copy neither reads nor changes the update settings.
         let update = if update_eligible {
@@ -100,6 +121,14 @@ impl Explorer {
             update_rx: None,
             new_folder: None,
             usage: None,
+            reveal: true,
+            search_text: String::new(),
+            search: None,
+            clipboard: Vec::new(),
+            cut: false,
+            jobs: Vec::new(),
+            errors_tx,
+            errors_rx,
         };
         app.expand_current();
         app
@@ -421,6 +450,10 @@ impl Explorer {
         self.selected = None;
         self.message = None;
         self.expand_current();
+        self.reveal = true;
+        // A search is for the folder it started in.
+        self.search_text.clear();
+        self.search = None;
     }
 
     fn request(&mut self, path: &Path, ctx: &egui::Context) {
@@ -448,11 +481,37 @@ impl Explorer {
         self.cache.clear();
         self.pending.clear();
         self.devices = filesystem::devices();
+        // Runs again on the next frame.
+        self.search = None;
+        // The tree shrinks while it reloads: find the open folder again.
+        self.reveal = true;
     }
 
     /// A root folder in the left pane (favorite or device) and its subtree.
     fn tree_root(&mut self, ui: &mut egui::Ui, path: &Path, label: &str, kind: tree::Kind) {
         self.tree(ui, path, label, kind, 0, &mut Vec::new(), true);
+    }
+
+    /// A favorite: a shortcut that opens its folder, which is then shown and
+    /// selected in the Devices tree; it never expands itself.
+    fn favorite(&mut self, ui: &mut egui::Ui, path: &Path, label: &str, kind: tree::Kind) {
+        let row = tree::show(
+            ui,
+            &tree::Row {
+                label,
+                kind,
+                depth: 0,
+                ancestors_last: &[],
+                last: true,
+                open: false,
+                selected: false,
+            },
+        );
+        let clicked = row.navigate || row.toggle;
+        row.response.on_hover_text(path.display().to_string());
+        if clicked {
+            self.navigate(path.into(), true);
+        }
     }
 
     /// A folder in the left pane and, if expanded, its subfolders.
@@ -490,6 +549,11 @@ impl Explorer {
                 selected: self.current == path,
             },
         );
+        if self.current == path && self.reveal {
+            // Scrolls only as far as needed to show the open folder.
+            row.response.scroll_to_me(None);
+            self.reveal = false;
+        }
         row.response.on_hover_text(path.display().to_string());
         if row.toggle {
             if open {
@@ -500,6 +564,10 @@ impl Explorer {
         }
         if row.navigate {
             self.navigate(path.into(), true);
+            // Clicking an open folder opens it and folds it up again.
+            if open {
+                self.expanded.remove(path);
+            }
         }
         if !open {
             return;
@@ -536,15 +604,238 @@ impl Explorer {
         }
     }
 
-    fn open_file(&mut self, path: &Path) {
-        match std::process::Command::new("xdg-open").arg(path).spawn() {
+    /// Starts, restarts or stops the search to match the search field, the
+    /// open folder and the hidden-files setting, and takes in its results.
+    fn update_search(&mut self, ctx: &egui::Context) {
+        let query = self.search_text.trim();
+        if query.is_empty() {
+            self.search = None;
+            return;
+        }
+        let current = self
+            .search
+            .as_ref()
+            .is_some_and(|s| s.query == query && s.dir == self.current && s.hidden == self.hidden);
+        if !current {
+            self.search = Some(search::Search::start(
+                ctx,
+                self.current.clone(),
+                query.into(),
+                self.hidden,
+            ));
+        }
+        if let Some(search) = &mut self.search {
+            search.receive();
+        }
+    }
+
+    /// What a click in the file list does: select the row, open a folder,
+    /// open a file on double-click.
+    fn table_clicked(&mut self, ctx: &egui::Context, clicked: TableClick) {
+        if let Some(path) = clicked.selected {
+            // An empty path: a click next to the rows.
+            self.selected = (!path.as_os_str().is_empty()).then_some(path);
+        }
+        match clicked.action {
+            Some(Action::Copy(path)) => self.copy(ctx, vec![path], false),
+            Some(Action::Cut(path)) => self.copy(ctx, vec![path], true),
+            Some(Action::Paste) => self.paste(ctx, self.clipboard.clone()),
+            Some(Action::Delete(path)) => self.delete(ctx, vec![path]),
+            Some(Action::Extract(path)) => self.extract(ctx, path),
+            Some(Action::NewFolder) => self.new_folder = Some(NewFolder::default()),
+            None => {}
+        }
+        if let Some(path) = clicked.navigate {
+            self.navigate(path, true);
+        }
+        if let Some(path) = clicked.open {
+            self.open_file(ctx, &path);
+        }
+    }
+
+    /// Remembers `paths` for Paste (to move them, if `cut`), and puts them
+    /// on the system clipboard as text, one per line, for other programs.
+    fn copy(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>, cut: bool) {
+        let text: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
+        ctx.copy_text(text.join("\n"));
+        self.clipboard = paths;
+        self.cut = cut;
+    }
+
+    /// Copies `sources` into the open folder, in the background; moves them
+    /// if they are what was cut, after which the clipboard is empty.
+    fn paste(&mut self, ctx: &egui::Context, sources: Vec<PathBuf>) {
+        if sources.is_empty() {
+            return;
+        }
+        let dir = self.current.clone();
+        let what = match &sources[..] {
+            [one] => format!(
+                "\"{}\"",
+                one.file_name().unwrap_or_default().to_string_lossy()
+            ),
+            many => format!("{} items", many.len()),
+        };
+        if self.cut && sources == self.clipboard {
+            self.clipboard.clear();
+            self.cut = false;
+            self.start_job(ctx, format!("Moving {what}…"), move || {
+                fileops::move_into(&sources, &dir)
+            });
+        } else {
+            self.start_job(ctx, format!("Pasting {what}…"), move || {
+                fileops::copy_into(&sources, &dir)
+            });
+        }
+    }
+
+    /// Moves `paths` to the trash, in the background.
+    fn delete(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>) {
+        if self.selected.as_ref().is_some_and(|s| paths.contains(s)) {
+            self.selected = None;
+        }
+        self.start_job(ctx, "Moving to the trash…".into(), move || {
+            fileops::trash(&paths).map(|()| Vec::new())
+        });
+    }
+
+    /// Extracts an archive into a new folder next to it, in the background.
+    fn extract(&mut self, ctx: &egui::Context, path: PathBuf) {
+        let label = format!(
+            "Extracting \"{}\"…",
+            path.file_name().unwrap_or_default().to_string_lossy()
+        );
+        self.start_job(ctx, label, move || {
+            fileops::extract(&path).map(|dir| vec![dir])
+        });
+    }
+
+    fn start_job(
+        &mut self,
+        ctx: &egui::Context,
+        label: String,
+        work: impl FnOnce() -> Result<Vec<PathBuf>, String> + Send + 'static,
+    ) {
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let _ = tx.send(work());
+            ctx.request_repaint();
+        });
+        self.message = None;
+        self.jobs.push((label, rx));
+    }
+
+    /// Takes in finished pastes and extractions: shows and selects what they
+    /// made, or their error.
+    fn poll_jobs(&mut self) {
+        while let Ok(error) = self.errors_rx.try_recv() {
+            self.message = Some(error);
+        }
+        let mut finished = Vec::new();
+        self.jobs.retain(|(_, rx)| match rx.try_recv() {
+            Ok(result) => {
+                finished.push(result);
+                false
+            }
+            Err(mpsc::TryRecvError::Empty) => true,
+            Err(mpsc::TryRecvError::Disconnected) => false,
+        });
+        for result in finished {
+            self.refresh();
+            match result {
+                Ok(paths) => self.selected = paths.into_iter().next(),
+                Err(error) => self.message = Some(error),
+            }
+        }
+    }
+
+    /// Ctrl+X, Ctrl+C, Ctrl+V and Delete in the file list (not while typing
+    /// in a field).
+    fn clipboard_keys(&mut self, ctx: &egui::Context) {
+        if ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        let events = ctx.input(|i| i.events.clone());
+        for event in events {
+            match event {
+                egui::Event::Copy | egui::Event::Cut => {
+                    if let Some(path) = self.selected.clone() {
+                        self.copy(ctx, vec![path], event == egui::Event::Cut);
+                    }
+                }
+                egui::Event::Key {
+                    key: egui::Key::Delete,
+                    pressed: true,
+                    ..
+                } => {
+                    if let Some(path) = self.selected.clone() {
+                        self.delete(ctx, vec![path]);
+                    }
+                }
+                // Files copied here, or in another file manager.
+                egui::Event::Paste(text) => self.paste(ctx, fileops::paths_in(&text)),
+                _ => {}
+            }
+        }
+    }
+
+    /// Runs a program (in its own folder), or opens any other file with its
+    /// default application. Failures show in the status bar.
+    fn open_file(&mut self, ctx: &egui::Context, path: &Path) {
+        let name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let program = filesystem::is_program(path);
+        let mut command = if program {
+            let mut command = std::process::Command::new(path);
+            if let Some(dir) = path.parent() {
+                command.current_dir(dir);
+            }
+            command
+        } else {
+            let mut command = std::process::Command::new("xdg-open");
+            command.arg(path);
+            command
+        };
+        // Its own process group: it keeps running when iksplorer closes.
+        use std::os::unix::process::CommandExt;
+        command
+            .process_group(0)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        self.message = None;
+        match command.spawn() {
             Ok(mut child) => {
+                let errors = self.errors_tx.clone();
+                let ctx = ctx.clone();
+                let started = std::time::Instant::now();
                 thread::spawn(move || {
-                    let _ = child.wait();
+                    let Ok(status) = child.wait() else {
+                        return;
+                    };
+                    if status.success() {
+                        return;
+                    }
+                    let error = if !program {
+                        format!(
+                            "Could not open \"{name}\": no application is set for this kind of file."
+                        )
+                    } else if started.elapsed().as_secs() < 5 {
+                        format!("\"{name}\" quit right after starting ({status}).")
+                    } else {
+                        // It ran for a while: its own business how it ended.
+                        return;
+                    };
+                    let _ = errors.send(error);
+                    ctx.request_repaint();
                 });
             }
             Err(error) => {
-                self.message = Some(format!("Could not open file: {error}"));
+                self.message = Some(format!("Could not open \"{name}\": {error}"));
             }
         }
     }
@@ -564,6 +855,8 @@ impl eframe::App for Explorer {
         self.error_window(&ctx);
         self.new_folder_window(&ctx);
         self.usage_window(&ctx);
+        self.poll_jobs();
+        self.clipboard_keys(&ctx);
         if ctx.input(|i| i.modifiers.command && i.modifiers.shift && i.key_pressed(egui::Key::N)) {
             self.new_folder = Some(NewFolder::default());
         }
@@ -580,6 +873,17 @@ impl eframe::App for Explorer {
                 self.navigation_buttons(ui);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     self.right_buttons(ui);
+                    let search = style::search_field(
+                        ui,
+                        &mut self.search_text,
+                        (ui.available_width() / 6.).max(140.),
+                    );
+                    if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::F)) {
+                        search.request_focus();
+                    }
+                    if search.lost_focus() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        self.search_text.clear();
+                    }
                     let location = ui.add(
                         egui::TextEdit::singleline(&mut self.location)
                             .desired_width(ui.available_width())
@@ -608,14 +912,31 @@ impl eframe::App for Explorer {
             });
             ui.add_space(6.);
         });
+        self.update_search(&ctx);
         egui::Panel::bottom("status").show(ui, |ui| {
             ui.horizontal(|ui| {
-                if let Some(Ok(entries)) = self.cache.get(&self.current) {
+                if let Some(search) = &self.search {
+                    let count = search.results.len();
+                    ui.weak(match count {
+                        1 => "1 match".to_string(),
+                        _ => format!("{count} matches"),
+                    });
+                    if count == search::LIMIT {
+                        ui.weak(format!("(stopped at {})", search::LIMIT));
+                    } else if !search.done {
+                        ui.spinner();
+                        ui.weak("Searching…");
+                    }
+                } else if let Some(Ok(entries)) = self.cache.get(&self.current) {
                     let folders = entries.iter().filter(|e| e.directory).count();
                     ui.weak(format!(
                         "{folders} folders · {} files",
                         entries.len() - folders
                     ));
+                }
+                for (label, _) in &self.jobs {
+                    ui.spinner();
+                    ui.weak(label);
                 }
                 if let Some(message) = &self.message {
                     ui.colored_label(ui.visuals().error_fg_color, message);
@@ -634,13 +955,8 @@ impl eframe::App for Explorer {
                         ui.spacing_mut().item_spacing.y = 0.;
                         ui.add_space(12.);
                         tree::heading(ui, "FAVORITES");
-                        self.tree_root(ui, &self.home.clone(), "Home", tree::Kind::Home);
-                        self.tree_root(
-                            ui,
-                            &self.downloads.clone(),
-                            "Downloads",
-                            tree::Kind::Folder,
-                        );
+                        self.favorite(ui, &self.home.clone(), "Home", tree::Kind::Home);
+                        self.favorite(ui, &self.downloads.clone(), "Downloads", tree::Kind::Folder);
                         ui.add_space(16.);
                         tree::heading(ui, "DEVICES");
                         for device in self.devices.clone() {
@@ -652,6 +968,29 @@ impl eframe::App for Explorer {
         egui::CentralPanel::default().show(ui, |ui| {
             // The folder's path is in the location bar: no heading here.
             ui.add_space(4.);
+            if let Some(search) = &self.search {
+                if search.results.is_empty() {
+                    if search.done {
+                        ui.weak(format!("Nothing here is named like “{}”.", search.query));
+                    } else {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.weak("Searching…");
+                        });
+                    }
+                    return;
+                }
+                let clicked = file_table(
+                    ui,
+                    "search-results",
+                    &search.results,
+                    &self.selected,
+                    Some(&search.dir),
+                    !self.clipboard.is_empty(),
+                );
+                self.table_clicked(&ctx, clicked);
+                return;
+            }
             match self.cache.get(&self.current).cloned() {
                 None => {
                     ui.spinner();
@@ -668,98 +1007,239 @@ impl eframe::App for Explorer {
                     if entries.is_empty() {
                         ui.weak("This directory is empty.");
                     }
-                    let mut navigate = None;
-                    let mut open = None;
-                    // Rows are clicked as a whole: no text selection, and so
-                    // no text cursor, on their labels.
-                    ui.style_mut().interaction.selectable_labels = false;
-                    // One fixed id: the column widths are the same in every
-                    // folder, and are saved with the window state on exit.
-                    TableBuilder::new(ui)
-                        .id_salt("file-list")
-                        .sense(egui::Sense::click())
-                        .striped(true)
-                        .resizable(true)
-                        .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-                        .column(Column::remainder().at_least(180.))
-                        .column(Column::initial(90.).at_least(65.))
-                        .column(Column::initial(140.).at_least(90.))
-                        .column(Column::initial(170.).at_least(150.))
-                        .header(28., |mut header| {
-                            for (title, right) in [
-                                ("Name", false),
-                                ("Size", true),
-                                ("Type", false),
-                                ("Last modified", true),
-                            ] {
-                                header.col(|ui| {
-                                    if right {
-                                        right_aligned(ui, |ui| ui.strong(title));
-                                    } else {
-                                        ui.strong(title);
-                                    }
-                                });
-                            }
-                        })
-                        .body(|body| {
-                            body.rows(28., entries.len(), |mut row| {
-                                let entry = &entries[row.index()];
-                                row.set_selected(self.selected.as_ref() == Some(&entry.path));
-                                row.col(|ui| {
-                                    ui.add_space(2.);
-                                    tree::icon(
-                                        ui,
-                                        if entry.directory {
-                                            tree::Kind::Folder
-                                        } else {
-                                            tree::Kind::File(tree::FileType::of(&entry.path))
-                                        },
-                                    );
-                                    ui.add_space(4.);
-                                    ui.label(&entry.name)
-                                        .on_hover_text(entry.path.display().to_string());
-                                });
-                                row.col(|ui| {
-                                    number(ui, filesystem::size_label(entry.size));
-                                });
-                                row.col(|ui| {
-                                    secondary(ui, &entry.kind);
-                                });
-                                row.col(|ui| {
-                                    number(
-                                        ui,
-                                        entry
-                                            .modified
-                                            .map(|time| {
-                                                DateTime::<Local>::from(time)
-                                                    .format("%Y-%m-%d %H:%M")
-                                                    .to_string()
-                                            })
-                                            .unwrap_or_else(|| "—".into()),
-                                    );
-                                });
-                                let response = row.response();
-                                if response.clicked() {
-                                    self.selected = Some(entry.path.clone());
-                                    if entry.directory {
-                                        navigate = Some(entry.path.clone());
-                                    }
-                                }
-                                if response.double_clicked() && !entry.directory {
-                                    open = Some(entry.path.clone());
-                                }
-                            });
-                        });
-                    if let Some(path) = navigate {
-                        self.navigate(path, true);
-                    }
-                    if let Some(path) = open {
-                        self.open_file(&path);
-                    }
+                    let clicked = file_table(
+                        ui,
+                        "file-list",
+                        &entries,
+                        &self.selected,
+                        None,
+                        !self.clipboard.is_empty(),
+                    );
+                    self.table_clicked(&ctx, clicked);
                 }
             }
         });
     }
+}
+
+/// Rows clicked in the file list.
+#[derive(Default)]
+struct TableClick {
+    selected: Option<PathBuf>,
+    navigate: Option<PathBuf>,
+    open: Option<PathBuf>,
+    action: Option<Action>,
+}
+
+/// A context menu choice.
+enum Action {
+    Copy(PathBuf),
+    Cut(PathBuf),
+    Paste,
+    Delete(PathBuf),
+    Extract(PathBuf),
+    NewFolder,
+}
+
+/// A context menu entry with an icon and, if given, its shortcut.
+fn menu_item(
+    ui: &mut egui::Ui,
+    icon: egui::ImageSource<'static>,
+    text: &str,
+    shortcut: &str,
+) -> egui::Response {
+    ui.add(style::icon_and_text(ui, icon, text).shortcut_text(shortcut))
+}
+
+/// The context menu of a file or folder in the list.
+fn entry_menu(ui: &mut egui::Ui, entry: &Entry, can_paste: bool, clicked: &mut TableClick) {
+    ui.set_min_width(220.);
+    let path = || entry.path.clone();
+    let (icon, label) = if entry.kind == "Program" {
+        (style::RUN, "Run")
+    } else {
+        (style::OPEN, "Open")
+    };
+    if menu_item(ui, icon, label, "").clicked() {
+        if entry.directory {
+            clicked.navigate = Some(path());
+        } else {
+            clicked.open = Some(path());
+        }
+        ui.close();
+    }
+    ui.separator();
+    if menu_item(ui, style::CUT, "Cut", "Ctrl+X").clicked() {
+        clicked.action = Some(Action::Cut(path()));
+        ui.close();
+    }
+    if menu_item(ui, style::COPY, "Copy", "Ctrl+C").clicked() {
+        clicked.action = Some(Action::Copy(path()));
+        ui.close();
+    }
+    paste_button(ui, can_paste, clicked);
+    if !entry.directory
+        && let Some((_, folder)) = fileops::archive(&entry.path)
+    {
+        ui.separator();
+        if menu_item(ui, style::EXTRACT, &format!("Extract to \"{folder}/\""), "").clicked() {
+            clicked.action = Some(Action::Extract(path()));
+            ui.close();
+        }
+    }
+    ui.separator();
+    if menu_item(ui, style::DELETE, "Delete", "Del")
+        .on_hover_text("Move to the trash")
+        .clicked()
+    {
+        clicked.action = Some(Action::Delete(path()));
+        ui.close();
+    }
+}
+
+fn paste_button(ui: &mut egui::Ui, can_paste: bool, clicked: &mut TableClick) {
+    let button = style::icon_and_text(ui, style::PASTE, "Paste").shortcut_text("Ctrl+V");
+    if ui
+        .add_enabled(can_paste, button)
+        .on_disabled_hover_text("Copy or cut a file or folder first")
+        .clicked()
+    {
+        clicked.action = Some(Action::Paste);
+        ui.close();
+    }
+}
+
+/// The file list. With `root` (search results), a Folder column shows where
+/// each entry is, relative to it. `id` keeps column widths apart for the two
+/// layouts.
+fn file_table(
+    ui: &mut egui::Ui,
+    id: &str,
+    entries: &[Entry],
+    selected: &Option<PathBuf>,
+    root: Option<&Path>,
+    can_paste: bool,
+) -> TableClick {
+    let mut clicked = TableClick::default();
+    // Behind the rows: a click on empty space clears the selection, a right
+    // click there offers Paste and New folder.
+    let background = ui.interact(
+        ui.available_rect_before_wrap(),
+        ui.scope_id().with("background"),
+        egui::Sense::click(),
+    );
+    if background.clicked() {
+        clicked.selected = Some(PathBuf::new());
+    }
+    background.context_menu(|ui| {
+        ui.set_min_width(220.);
+        paste_button(ui, can_paste, &mut clicked);
+        if menu_item(ui, style::NEW_FOLDER, "New folder", "Ctrl+Shift+N").clicked() {
+            clicked.action = Some(Action::NewFolder);
+            ui.close();
+        }
+    });
+    // Rows are clicked as a whole: no text selection, and so no text cursor,
+    // on their labels.
+    ui.style_mut().interaction.selectable_labels = false;
+    let mut columns = vec![("Name", false)];
+    if root.is_some() {
+        columns.push(("Folder", false));
+    }
+    columns.extend([("Size", true), ("Type", false), ("Last modified", true)]);
+    // One fixed id: the column widths are the same in every folder, and are
+    // saved with the window state on exit.
+    let mut table = TableBuilder::new(ui)
+        .id_salt(id)
+        .sense(egui::Sense::click())
+        .striped(true)
+        .resizable(true)
+        .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+        .column(Column::remainder().at_least(180.));
+    if root.is_some() {
+        table = table.column(Column::initial(220.).at_least(80.).clip(true));
+    }
+    table
+        .column(Column::initial(90.).at_least(65.))
+        .column(Column::initial(140.).at_least(90.))
+        .column(Column::initial(170.).at_least(150.))
+        .header(28., |mut header| {
+            for (title, right) in columns {
+                header.col(|ui| {
+                    if right {
+                        right_aligned(ui, |ui| ui.strong(title));
+                    } else {
+                        ui.strong(title);
+                    }
+                });
+            }
+        })
+        .body(|body| {
+            body.rows(28., entries.len(), |mut row| {
+                let entry = &entries[row.index()];
+                row.set_selected(selected.as_ref() == Some(&entry.path));
+                row.col(|ui| {
+                    ui.add_space(2.);
+                    tree::icon(
+                        ui,
+                        if entry.directory {
+                            tree::Kind::Folder
+                        } else {
+                            tree::Kind::File(tree::FileType::of(&entry.path))
+                        },
+                    );
+                    ui.add_space(4.);
+                    ui.label(&entry.name)
+                        .on_hover_text(entry.path.display().to_string());
+                });
+                if let Some(root) = root {
+                    row.col(|ui| {
+                        let folder = entry
+                            .path
+                            .parent()
+                            .and_then(|p| p.strip_prefix(root).ok())
+                            .filter(|p| !p.as_os_str().is_empty())
+                            .map(|p| format!("./{}", p.display()))
+                            .unwrap_or_else(|| ".".into());
+                        secondary(ui, folder);
+                    });
+                }
+                row.col(|ui| {
+                    number(ui, filesystem::size_label(entry.size));
+                });
+                row.col(|ui| {
+                    secondary(ui, &entry.kind);
+                });
+                row.col(|ui| {
+                    number(
+                        ui,
+                        entry
+                            .modified
+                            .map(|time| {
+                                DateTime::<Local>::from(time)
+                                    .format("%Y-%m-%d %H:%M")
+                                    .to_string()
+                            })
+                            .unwrap_or_else(|| "—".into()),
+                    );
+                });
+                let response = row.response();
+                if response.secondary_clicked() {
+                    clicked.selected = Some(entry.path.clone());
+                }
+                response.context_menu(|ui| entry_menu(ui, entry, can_paste, &mut clicked));
+                if response.clicked() {
+                    clicked.selected = Some(entry.path.clone());
+                    if entry.directory {
+                        clicked.navigate = Some(entry.path.clone());
+                    }
+                }
+                if response.double_clicked() && !entry.directory {
+                    clicked.open = Some(entry.path.clone());
+                }
+            });
+        });
+    clicked
 }
 
 /// Lays out `add` against the right edge of a table cell, clear of the next

@@ -1,0 +1,372 @@
+//! Copying files and folders, and extracting archives. Both can take a
+//! while, so they are meant to run on a background thread.
+
+use std::{
+    fs, io,
+    os::unix::ffi::OsStrExt,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+/// Copies `sources` (files, folders with everything in them, symbolic links
+/// as links) into `dir`. A name that is taken there gets a number, as
+/// "name (2).txt". Returns the new paths.
+pub fn copy_into(sources: &[PathBuf], dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut copied = Vec::new();
+    for source in sources {
+        let name = source
+            .file_name()
+            .ok_or_else(|| format!("Can't copy {}", source.display()))?;
+        if dir.starts_with(source) {
+            return Err(format!(
+                "Can't copy \"{}\" into itself.",
+                name.to_string_lossy()
+            ));
+        }
+        let target = free_name(dir, &name.to_string_lossy());
+        copy(source, &target)
+            .map_err(|e| format!("Copying \"{}\" failed: {e}", name.to_string_lossy()))?;
+        copied.push(target);
+    }
+    Ok(copied)
+}
+
+/// Moves `sources` into `dir`, numbering taken names like [`copy_into`].
+/// Across file systems it copies, then removes the original. Returns the new
+/// paths; something already in `dir` stays where it is.
+pub fn move_into(sources: &[PathBuf], dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut moved = Vec::new();
+    for source in sources {
+        let name = source
+            .file_name()
+            .ok_or_else(|| format!("Can't move {}", source.display()))?;
+        let failed = |e: io::Error| format!("Moving \"{}\" failed: {e}", name.to_string_lossy());
+        if source.parent() == Some(dir) {
+            moved.push(source.clone());
+            continue;
+        }
+        if dir.starts_with(source) {
+            return Err(format!(
+                "Can't move \"{}\" into itself.",
+                name.to_string_lossy()
+            ));
+        }
+        let target = free_name(dir, &name.to_string_lossy());
+        match fs::rename(source, &target) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {
+                copy(source, &target).map_err(failed)?;
+                let removed = if fs::symlink_metadata(source).is_ok_and(|m| m.is_dir()) {
+                    fs::remove_dir_all(source)
+                } else {
+                    fs::remove_file(source)
+                };
+                removed.map_err(failed)?;
+            }
+            Err(e) => return Err(failed(e)),
+        }
+        moved.push(target);
+    }
+    Ok(moved)
+}
+
+/// Moves `paths` to the trash, where they can be restored from.
+pub fn trash(paths: &[PathBuf]) -> Result<(), String> {
+    run(Command::new("gio").arg("trash").arg("--").args(paths))
+        .map_err(|e| format!("Moving to the trash failed: {e}"))
+}
+
+fn copy(source: &Path, target: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(source)?;
+    if meta.is_symlink() {
+        std::os::unix::fs::symlink(fs::read_link(source)?, target)
+    } else if meta.is_dir() {
+        fs::create_dir(target)?;
+        for entry in fs::read_dir(source)? {
+            let entry = entry?;
+            copy(&entry.path(), &target.join(entry.file_name()))?;
+        }
+        fs::set_permissions(target, meta.permissions())
+    } else {
+        fs::copy(source, target).map(|_| ())
+    }
+}
+
+/// `name` in `dir`, or if that is taken "name (2)", "name (3)" and so on,
+/// numbered before the extension: "photo (2).jpg", "backup (2).tar.gz".
+pub fn free_name(dir: &Path, name: &str) -> PathBuf {
+    let path = dir.join(name);
+    if fs::symlink_metadata(&path).is_err() {
+        return path;
+    }
+    let (stem, ext) = split_extension(name);
+    (2..)
+        .map(|n| dir.join(format!("{stem} ({n}){ext}")))
+        .find(|p| fs::symlink_metadata(p).is_err())
+        .unwrap()
+}
+
+/// "a.tar.gz" → ("a", ".tar.gz"); "a.txt" → ("a", ".txt"); ".bashrc" and
+/// "folder" have no extension.
+fn split_extension(name: &str) -> (&str, &str) {
+    let lower = name.to_lowercase();
+    for double in [".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst"] {
+        if lower.ends_with(double) && name.len() > double.len() {
+            return name.split_at(name.len() - double.len());
+        }
+    }
+    match name.rfind('.') {
+        Some(dot) if dot > 0 => name.split_at(dot),
+        _ => (name, ""),
+    }
+}
+
+/// Kinds of archive this can extract.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Archive {
+    Zip,
+    /// Any tar, compressed or not: tar finds out which.
+    Tar,
+}
+
+/// The archive kind and the name of the folder to extract into ("photos"
+/// for "photos.tar.gz"), or `None` if `path` is no archive this handles.
+pub fn archive(path: &Path) -> Option<(Archive, String)> {
+    let name = path.file_name()?.to_string_lossy();
+    let lower = name.to_lowercase();
+    let kinds = [
+        (".zip", Archive::Zip),
+        (".tar", Archive::Tar),
+        (".tar.gz", Archive::Tar),
+        (".tgz", Archive::Tar),
+        (".tar.bz2", Archive::Tar),
+        (".tbz2", Archive::Tar),
+        (".tar.xz", Archive::Tar),
+        (".txz", Archive::Tar),
+        (".tar.zst", Archive::Tar),
+        (".tzst", Archive::Tar),
+    ];
+    kinds.iter().find_map(|&(ext, kind)| {
+        (lower.ends_with(ext) && name.len() > ext.len())
+            .then(|| (kind, name[..name.len() - ext.len()].to_string()))
+    })
+}
+
+/// Extracts `path` into a new folder next to it, named after it. Returns
+/// that folder.
+pub fn extract(path: &Path) -> Result<PathBuf, String> {
+    let (kind, folder) = archive(path).ok_or("This is not an archive.")?;
+    let dir = path.parent().ok_or("This is not an archive.")?;
+    let target = free_name(dir, &folder);
+    fs::create_dir(&target).map_err(|e| format!("Can't create {}: {e}", target.display()))?;
+    let result = match kind {
+        Archive::Zip => run(Command::new("unzip")
+            .arg("-q")
+            .arg(path)
+            .arg("-d")
+            .arg(&target))
+        .or_else(|_| {
+            // Without unzip: Python's zipfile, usually there.
+            run(Command::new("python3")
+                .args(["-m", "zipfile", "-e"])
+                .arg(path)
+                .arg(&target))
+        }),
+        Archive::Tar => run(Command::new("tar")
+            .arg("-xf")
+            .arg(path)
+            .arg("-C")
+            .arg(&target)),
+    };
+    match result {
+        Ok(()) => Ok(target),
+        Err(e) => {
+            let _ = fs::remove_dir_all(&target);
+            Err(format!(
+                "Extracting \"{}\" failed: {e}",
+                path.file_name().unwrap_or_default().to_string_lossy()
+            ))
+        }
+    }
+}
+
+fn run(command: &mut Command) -> Result<(), String> {
+    let output = command.output().map_err(|e| e.to_string())?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        let error = String::from_utf8_lossy(&output.stderr);
+        Err(error
+            .lines()
+            .last()
+            .unwrap_or("unknown error")
+            .trim()
+            .into())
+    }
+}
+
+/// Files in clipboard text, as other file managers and terminals put them
+/// there: one per line, absolute paths or file:// URIs, maybe after a line
+/// "copy" or "cut". Empty unless every line is a file that exists.
+pub fn paths_in(text: &str) -> Vec<PathBuf> {
+    let mut lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if matches!(lines.first(), Some(&"copy" | &"cut")) {
+        lines.remove(0);
+    }
+    let paths: Vec<PathBuf> = lines
+        .iter()
+        .filter_map(|line| match line.strip_prefix("file://") {
+            Some(uri) => Some(PathBuf::from(std::ffi::OsStr::from_bytes(&percent_decode(
+                uri,
+            )))),
+            None => line.starts_with('/').then(|| PathBuf::from(line)),
+        })
+        .collect();
+    if paths.len() == lines.len() && paths.iter().all(|p| fs::symlink_metadata(p).is_ok()) {
+        paths
+    } else {
+        Vec::new()
+    }
+}
+
+fn percent_decode(s: &str) -> Vec<u8> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && let Some(byte) = s
+                .get(i + 1..i + 3)
+                .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+        {
+            out.push(byte);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("iksplorer-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn archives_and_their_folders() {
+        let folder = |name: &str| archive(Path::new(name));
+        assert_eq!(folder("a.zip"), Some((Archive::Zip, "a".into())));
+        assert_eq!(
+            folder("Photos 2025.TAR.GZ"),
+            Some((Archive::Tar, "Photos 2025".into()))
+        );
+        assert_eq!(folder("x.tgz"), Some((Archive::Tar, "x".into())));
+        assert_eq!(folder("notes.txt"), None);
+        assert_eq!(folder(".zip"), None);
+    }
+
+    #[test]
+    fn numbered_names_keep_the_extension() {
+        let dir = temp("names");
+        fs::write(dir.join("photo.jpg"), "").unwrap();
+        fs::write(dir.join("backup.tar.gz"), "").unwrap();
+        fs::create_dir(dir.join("folder")).unwrap();
+        assert_eq!(free_name(&dir, "new.txt"), dir.join("new.txt"));
+        assert_eq!(free_name(&dir, "photo.jpg"), dir.join("photo (2).jpg"));
+        assert_eq!(
+            free_name(&dir, "backup.tar.gz"),
+            dir.join("backup (2).tar.gz")
+        );
+        assert_eq!(free_name(&dir, "folder"), dir.join("folder (2)"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn copies_folders_and_refuses_to_copy_into_themselves() {
+        let dir = temp("copy");
+        fs::create_dir_all(dir.join("src/sub")).unwrap();
+        fs::write(dir.join("src/sub/file.txt"), "hello").unwrap();
+        std::os::unix::fs::symlink("sub/file.txt", dir.join("src/link")).unwrap();
+        let copied = copy_into(&[dir.join("src")], &dir).unwrap();
+        assert_eq!(copied, [dir.join("src (2)")]);
+        assert_eq!(
+            fs::read_to_string(dir.join("src (2)/sub/file.txt")).unwrap(),
+            "hello"
+        );
+        assert!(
+            fs::symlink_metadata(dir.join("src (2)/link"))
+                .unwrap()
+                .is_symlink()
+        );
+        assert!(copy_into(&[dir.join("src")], &dir.join("src/sub")).is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn moves_and_numbers_taken_names() {
+        let dir = temp("move");
+        fs::create_dir_all(dir.join("from")).unwrap();
+        fs::create_dir_all(dir.join("to")).unwrap();
+        fs::write(dir.join("from/a.txt"), "new").unwrap();
+        fs::write(dir.join("to/a.txt"), "old").unwrap();
+        let moved = move_into(&[dir.join("from/a.txt")], &dir.join("to")).unwrap();
+        assert_eq!(moved, [dir.join("to/a (2).txt")]);
+        assert!(!dir.join("from/a.txt").exists());
+        assert_eq!(fs::read_to_string(dir.join("to/a.txt")).unwrap(), "old");
+        // Into its own folder: nothing happens.
+        let same = move_into(&[dir.join("to/a.txt")], &dir.join("to")).unwrap();
+        assert_eq!(same, [dir.join("to/a.txt")]);
+        assert!(move_into(&[dir.join("to")], &dir.join("to")).is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn extracts_a_tar_next_to_it() {
+        let dir = temp("extract");
+        fs::create_dir(dir.join("content")).unwrap();
+        fs::write(dir.join("content/a.txt"), "a").unwrap();
+        let status = Command::new("tar")
+            .arg("-czf")
+            .arg(dir.join("pack.tar.gz"))
+            .arg("-C")
+            .arg(dir.join("content"))
+            .arg("a.txt")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(extract(&dir.join("pack.tar.gz")).unwrap(), dir.join("pack"));
+        assert_eq!(fs::read_to_string(dir.join("pack/a.txt")).unwrap(), "a");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn clipboard_paths() {
+        let dir = temp("clip");
+        fs::write(dir.join("a b.txt"), "").unwrap();
+        let file = dir.join("a b.txt");
+        let uri = format!("file://{}", file.display()).replace(' ', "%20");
+        assert_eq!(
+            paths_in(&format!("copy\n{uri}\n")),
+            std::slice::from_ref(&file)
+        );
+        assert_eq!(
+            paths_in(&file.display().to_string()),
+            std::slice::from_ref(&file)
+        );
+        assert!(paths_in("hello world").is_empty());
+        assert!(paths_in(&format!("{}\n/does/not/exist", file.display())).is_empty());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}

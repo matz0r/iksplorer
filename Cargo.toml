@@ -5,7 +5,7 @@ edition = "2024"
 description = "A two-pane Linux file explorer"
 
 [dependencies]
-eframe = { version = "0.37", default-features = false, features = ["default_fonts", "glow", "x11", "wayland", "persistence"] }
+eframe = { version = "0.37", default-features = false, features = ["clipboard", "default_fonts", "glow", "x11", "wayland", "persistence"] }
 # serde: column widths of the file list are saved with the window state
 # svg: toolbar icons
 egui_extras = { version = "0.37", features = ["serde", "svg"] }
@@ -21,3 +21,9 @@ tar = { version = "0.4.46", default-features = false }
 [profile.release]
 lto = true
 strip = "debuginfo"
+
+# Keep local build/test artifacts small. Tests inherit the dev profile.
+# For debugger sessions: CARGO_PROFILE_DEV_DEBUG=2 cargo build
+[profile.dev]
+debug = 0
+incremental = false

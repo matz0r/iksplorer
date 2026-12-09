@@ -15,6 +15,14 @@ pub const REFRESH: egui::ImageSource = egui::include_image!("../assets/icons/ref
 pub const NEW_FOLDER: egui::ImageSource = egui::include_image!("../assets/icons/new-folder.svg");
 pub const TERMINAL: egui::ImageSource = egui::include_image!("../assets/icons/terminal.svg");
 pub const HIDDEN: egui::ImageSource = egui::include_image!("../assets/icons/hidden.svg");
+pub const SEARCH: egui::ImageSource = egui::include_image!("../assets/icons/search.svg");
+pub const RUN: egui::ImageSource = egui::include_image!("../assets/icons/run.svg");
+pub const OPEN: egui::ImageSource = egui::include_image!("../assets/icons/open.svg");
+pub const COPY: egui::ImageSource = egui::include_image!("../assets/icons/copy.svg");
+pub const CUT: egui::ImageSource = egui::include_image!("../assets/icons/cut.svg");
+pub const PASTE: egui::ImageSource = egui::include_image!("../assets/icons/paste.svg");
+pub const EXTRACT: egui::ImageSource = egui::include_image!("../assets/icons/extract.svg");
+pub const DELETE: egui::ImageSource = egui::include_image!("../assets/icons/delete.svg");
 pub const PIE_CHART: egui::ImageSource = egui::include_image!("../assets/icons/pie-chart.svg");
 pub const SETTINGS: egui::ImageSource = egui::include_image!("../assets/icons/settings.svg");
 pub const INSTALL: egui::ImageSource = egui::include_image!("../assets/icons/install.svg");
@@ -207,6 +215,58 @@ fn paint_icon(ui: &Ui, rect: Rect, icon: egui::ImageSource, size: f32, color: Co
 }
 
 /// A toolbar button showing an SVG `icon`, in the button's text color.
+/// A search field: a text field with a magnifier in front of the text and,
+/// once something is typed, an x at the end that clears it.
+pub fn search_field(ui: &mut Ui, text: &mut String, width: f32) -> egui::Response {
+    // The right margin always leaves room for the x, so the text doesn't
+    // shift when it appears.
+    let mut response = ui.add(
+        egui::TextEdit::singleline(text)
+            .hint_text("Search")
+            .desired_width(width)
+            .margin(egui::Margin {
+                left: 28,
+                right: 26,
+                top: 6,
+                bottom: 6,
+            }),
+    );
+    let rect = response.rect;
+    let icon = Rect::from_center_size(
+        egui::pos2(rect.left() + 15., rect.center().y),
+        Vec2::splat(ICON),
+    );
+    paint_icon(ui, icon, SEARCH, 14., ui.visuals().weak_text_color());
+    if !text.is_empty() {
+        let area = Rect::from_center_size(
+            egui::pos2(rect.right() - 14., rect.center().y),
+            Vec2::splat(20.),
+        );
+        let clear = ui
+            .interact(area, response.id.with("clear"), egui::Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text("Clear the search");
+        let color = if clear.hovered() {
+            ui.painter()
+                .circle_filled(area.center(), 9., ui.visuals().widgets.hovered.bg_fill);
+            ui.visuals().strong_text_color()
+        } else {
+            ui.visuals().weak_text_color()
+        };
+        let (c, r) = (area.center(), 4.);
+        let stroke = egui::Stroke::new(1.6, color);
+        ui.painter()
+            .line_segment([c + Vec2::new(-r, -r), c + Vec2::new(r, r)], stroke);
+        ui.painter()
+            .line_segment([c + Vec2::new(-r, r), c + Vec2::new(r, -r)], stroke);
+        if clear.clicked() {
+            text.clear();
+            response.mark_changed();
+        }
+    }
+    response
+}
+
 pub fn icon_button(
     ui: &mut Ui,
     icon: egui::ImageSource,
