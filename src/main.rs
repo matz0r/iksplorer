@@ -208,7 +208,7 @@ impl Explorer {
         }
     }
 
-    /// The Settings menu: update check and desktop integration.
+    /// The Settings menu: update check, desktop integration and the version.
     fn settings_menu(&mut self, ui: &mut egui::Ui) {
         ui.weak("Updates");
         if self.update_eligible {
@@ -240,6 +240,9 @@ impl Explorer {
         } else if let Ok(path) = install::installed_exe() {
             ui.label(format!("Installed in {}", path.display()));
         }
+
+        ui.separator();
+        ui.weak(format!("iksplorer {}", env!("CARGO_PKG_VERSION")));
     }
 
     /// "Check for updates" switch and its status (installed copy only).

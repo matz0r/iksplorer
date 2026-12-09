@@ -32,7 +32,9 @@ attached to each [release](https://github.com/matz0r/iksplorer/releases).
 
 Unpack `iksplorer-<version>-linux-x86_64.tar.gz` and start `iksplorer`. Click
 **Install for this user** in the **Settings** menu (the sliders button) to copy it to `~/.local/bin/iksplorer` and add it to
-your application menu; it also shows up under "Open with" for folders. No
+your application menu with its icon (it refreshes the user icon cache, so the
+menu and taskbar find the icon); it also shows up under "Open with" for folders. The
+Settings menu also shows the running version. No
 administrator password is needed. The installed copy opens at the same folder
 and the downloaded one closes. You can then delete the download.
 

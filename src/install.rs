@@ -122,11 +122,30 @@ fn integrate(target: &Path) -> Result<(), String> {
         exec_quote(&target.to_string_lossy())
     );
     std::fs::write(&desktop, entry).map_err(|e| format!("Can't write the menu entry: {e}"))?;
+    refresh_icon_cache(&data.join("icons/hicolor"));
     // Makes "Open with" pick up the MimeType list; harmless if missing.
     let _ = std::process::Command::new("update-desktop-database")
         .arg(data.join("applications"))
         .output();
     Ok(())
+}
+
+/// Menus and taskbars (GTK) trust an existing icon-theme.cache and don't see
+/// an icon added after it was made: rebuild it, or remove it if that fails,
+/// so they look in the folders again.
+fn refresh_icon_cache(theme: &Path) {
+    let cache = theme.join("icon-theme.cache");
+    if !cache.exists() {
+        return;
+    }
+    let rebuilt = std::process::Command::new("gtk-update-icon-cache")
+        .args(["-f", "-t", "-q"])
+        .arg(theme)
+        .status()
+        .is_ok_and(|s| s.success());
+    if !rebuilt {
+        let _ = std::fs::remove_file(cache);
+    }
 }
 
 /// Quotes a path for a desktop entry's Exec key: quoted-argument escaping
