@@ -800,8 +800,9 @@ fn normalize(path: &Path) -> PathBuf {
     result
 }
 
-/// assets/icon.svg rendered as a 256 px PNG: the window icon, so a copy run
+/// assets/icon.svg rendered as a PNG: the window icon, so a copy run
 /// from the download shows it too, not only the installed one.
+/// 128 px: X11 drops a 256 px icon (too big for winit's request), leaving none.
 const ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
 
 fn window_icon() -> egui::IconData {
@@ -882,7 +883,7 @@ mod tests {
     #[test]
     fn window_icon_decodes() {
         let icon = window_icon();
-        assert_eq!((icon.width, icon.height), (256, 256));
+        assert_eq!((icon.width, icon.height), (128, 128));
     }
     #[test]
     fn location_normalization_stays_at_root() {

@@ -65,10 +65,12 @@ without a tag it only builds the package as a workflow artifact.
 ## Icon
 
 `assets/icon.svg` is the application menu icon; `assets/icon.png` is the same
-icon as the window icon. After changing the SVG, regenerate the PNG:
+icon as the window icon, at 128 px: on X11 a 256 px icon is too big to be set,
+and the window then has none in the taskbar. After changing the SVG,
+regenerate the PNG:
 
 ```sh
-ffmpeg -i assets/icon.svg -vf scale=256:256 -pix_fmt rgba -y assets/icon.png
+ffmpeg -i assets/icon.svg -vf scale=128:128 -pix_fmt rgba -y assets/icon.png
 ```
 
 ## Check
