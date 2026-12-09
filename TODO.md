@@ -2,3 +2,4 @@
 - multiple file selection
   - add to zip (default filename = parent dir)
   - copy/cut
+- context item for dirs -> add to favorites
