@@ -7,6 +7,7 @@
 //! update-last-check = 1796832010
 //! update-latest = 0.1.2
 //! folder-icon = music /home/me/Music
+//! favorite = /home/me/Projects
 //! ```
 //!
 //! Each part of the program writes only its own keys; other lines, also
@@ -19,6 +20,78 @@ use std::{
 };
 
 const FOLDER_ICON: &str = "folder-icon";
+const FAVORITE: &str = "favorite";
+
+/// Favorite folders in the left pane: Home and Downloads always, then the
+/// ones added from a folder's context menu, in the order they were added.
+pub struct Favorites {
+    file: Option<PathBuf>,
+    fixed: [PathBuf; 2],
+    added: Vec<PathBuf>,
+}
+
+impl Favorites {
+    pub fn load(home: PathBuf, downloads: PathBuf) -> Self {
+        Self {
+            file: file(),
+            fixed: [home, downloads],
+            added: parse_favorites(&read()),
+        }
+    }
+
+    /// The added favorites, not Home and Downloads.
+    pub fn added(&self) -> &[PathBuf] {
+        &self.added
+    }
+
+    /// Whether `path` is Home or Downloads, which can't be added or removed.
+    pub fn is_fixed(&self, path: &Path) -> bool {
+        self.fixed.iter().any(|f| f == path)
+    }
+
+    pub fn contains(&self, path: &Path) -> bool {
+        self.is_fixed(path) || self.added.iter().any(|f| f == path)
+    }
+
+    /// Adds `path` at the end and saves the config file.
+    pub fn add(&mut self, path: &Path) -> Result<(), String> {
+        if !self.contains(path) {
+            self.added.push(path.to_path_buf());
+        }
+        self.save()
+    }
+
+    /// Removes `path` and saves the config file.
+    pub fn remove(&mut self, path: &Path) -> Result<(), String> {
+        self.added.retain(|f| f != path);
+        self.save()
+    }
+
+    fn save(&self) -> Result<(), String> {
+        let Some(file) = &self.file else {
+            return Err("No config folder: HOME is not set.".into());
+        };
+        write_to(file, &[FAVORITE], favorite_lines(&self.added))
+    }
+}
+
+/// The favorites in a config file's text, in order, without duplicates.
+fn parse_favorites(text: &str) -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for path in values(text, FAVORITE).map(PathBuf::from) {
+        if path.is_absolute() && !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+    paths
+}
+
+fn favorite_lines(paths: &[PathBuf]) -> Vec<String> {
+    paths
+        .iter()
+        .map(|path| format!("{FAVORITE} = {}", path.display()))
+        .collect()
+}
 
 /// Folder icons: the ones chosen in Properties, and the defaults (Downloads
 /// for the downloads folder).
@@ -183,6 +256,53 @@ mod tests {
             "# mine\ncolor = blue\nfolder-icon = code /home/me/Code\nfolder-icon = music /home/me/My Music\n\
              folder-icon = theme:folder-music /home/me/Songs\nfolder-icon = file:/home/me/my%20icon.png /home/me/x\n"
         );
+    }
+
+    #[test]
+    fn favorites_round_trip_in_order() {
+        let text = "favorite = /home/me/Zeta\nfolder-icon = music /home/me/Music\nfavorite = relative\nfavorite = /home/me/My Projects\nfavorite = /home/me/Zeta\n";
+        let added = parse_favorites(text);
+        assert_eq!(
+            added,
+            [
+                PathBuf::from("/home/me/Zeta"),
+                "/home/me/My Projects".into()
+            ]
+        );
+        assert_eq!(
+            replace(text, &[FAVORITE], favorite_lines(&added)),
+            "folder-icon = music /home/me/Music\nfavorite = /home/me/Zeta\nfavorite = /home/me/My Projects\n"
+        );
+    }
+
+    #[test]
+    fn favorites_add_and_remove() {
+        let file = std::env::temp_dir().join(format!("iksplorer-favorites-{}", std::process::id()));
+        let mut favorites = Favorites {
+            file: Some(file.clone()),
+            fixed: ["/home/me".into(), "/home/me/Downloads".into()],
+            added: Vec::new(),
+        };
+        assert!(favorites.contains(Path::new("/home/me/Downloads")));
+        assert!(favorites.is_fixed(Path::new("/home/me")));
+        favorites.add(Path::new("/home/me/Code")).unwrap();
+        favorites.add(Path::new("/home/me/Code")).unwrap();
+        favorites.add(Path::new("/srv")).unwrap();
+        assert_eq!(
+            favorites.added(),
+            [PathBuf::from("/home/me/Code"), "/srv".into()]
+        );
+        assert_eq!(
+            parse_favorites(&std::fs::read_to_string(&file).unwrap()),
+            favorites.added()
+        );
+        favorites.remove(Path::new("/home/me/Code")).unwrap();
+        assert_eq!(favorites.added(), [PathBuf::from("/srv")]);
+        assert_eq!(
+            parse_favorites(&std::fs::read_to_string(&file).unwrap()),
+            favorites.added()
+        );
+        let _ = std::fs::remove_file(file);
     }
 
     #[test]

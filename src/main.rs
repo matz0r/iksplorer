@@ -5,6 +5,7 @@ mod icons;
 mod install;
 mod mime;
 mod search;
+mod selection;
 mod style;
 mod terminal;
 mod tree;
@@ -15,6 +16,7 @@ use chrono::{DateTime, Local};
 use eframe::egui;
 use egui_extras::{Column, TableBuilder};
 use filesystem::{Device, Entry};
+use selection::Selection;
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
@@ -111,6 +113,82 @@ struct NewFolder {
     error: Option<String>,
 }
 
+/// The Add to zip dialog: what to pack, the file name and the last error.
+struct ZipDialog {
+    paths: Vec<PathBuf>,
+    name: String,
+    error: Option<String>,
+}
+
+/// What a name dialog's buttons and keys asked for.
+#[derive(PartialEq)]
+enum Answer {
+    None,
+    Confirm,
+    Cancel,
+}
+
+/// A small window that asks for a name: `info` above the field, `button`
+/// to confirm (also Enter), Cancel or Esc to close.
+fn name_dialog(
+    ctx: &egui::Context,
+    title: &str,
+    info: &str,
+    hint: &str,
+    button: &str,
+    name: &mut String,
+    error: &mut Option<String>,
+) -> Answer {
+    let mut open = true;
+    let mut answer = Answer::None;
+    egui::Window::new(title)
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .show(ctx, |ui| {
+            ui.weak(info);
+            let field = ui.add(
+                egui::TextEdit::singleline(name)
+                    .hint_text(hint)
+                    .desired_width(300.),
+            );
+            if !field.has_focus() && !field.lost_focus() {
+                field.request_focus();
+            }
+            if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                answer = Answer::Confirm;
+            }
+            if field.changed() {
+                *error = None;
+            }
+            if let Some(error) = error {
+                ui.colored_label(ui.visuals().error_fg_color, error.as_str());
+            }
+            ui.add_space(4.);
+            // At the right edge of the field: Cancel, then the confirming
+            // button (laid out from the right, so added first). As wide as
+            // the field, so the window doesn't grow to fit the layout.
+            let width = field.rect.width();
+            let layout = egui::Layout::right_to_left(egui::Align::Center);
+            ui.allocate_ui_with_layout(egui::vec2(width, 0.), layout, |ui| {
+                if ui
+                    .add_enabled(!name.trim().is_empty(), egui::Button::new(button))
+                    .clicked()
+                {
+                    answer = Answer::Confirm;
+                }
+                if ui.button("Cancel").clicked() {
+                    answer = Answer::Cancel;
+                }
+            });
+        });
+    if !open || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        answer = Answer::Cancel;
+    }
+    answer
+}
+
 struct Explorer {
     current: PathBuf,
     location: String,
@@ -122,7 +200,7 @@ struct Explorer {
     expanded: HashSet<PathBuf>,
     history: Vec<PathBuf>,
     history_index: usize,
-    selected: Option<PathBuf>,
+    selected: Selection,
     hidden: bool,
     generation: u64,
     tx: mpsc::Sender<Loaded>,
@@ -138,10 +216,13 @@ struct Explorer {
     updating: bool,
     update_rx: Option<mpsc::Receiver<update::Msg>>,
     new_folder: Option<NewFolder>,
+    zip: Option<ZipDialog>,
     properties: Option<Properties>,
     picker: Option<IconPicker>,
     /// Icons of folders: chosen ones, saved in the config file.
     folder_icons: config::FolderIcons,
+    /// Favorite folders in the left pane, saved in the config file.
+    favorites: config::Favorites,
     /// The Disk usage window and its scan, while it is open.
     usage: Option<usage::Scan>,
     /// Scroll the tree to the open folder once its row is shown.
@@ -187,7 +268,7 @@ impl Explorer {
             expanded: HashSet::new(),
             history: vec![home.clone()],
             history_index: 0,
-            selected: None,
+            selected: Selection::default(),
             hidden: false,
             generation: 0,
             tx,
@@ -200,9 +281,11 @@ impl Explorer {
             updating: false,
             update_rx: None,
             new_folder: None,
+            zip: None,
             properties: None,
             picker: None,
             folder_icons: config::FolderIcons::load(filesystem::downloads(&home)),
+            favorites: config::Favorites::load(home.clone(), filesystem::downloads(&home)),
             usage: None,
             reveal: true,
             search_text: String::new(),
@@ -819,53 +902,71 @@ impl Explorer {
         let Some(dialog) = &mut self.new_folder else {
             return;
         };
-        let mut open = true;
-        let mut create = false;
-        let mut cancel = false;
-        egui::Window::new("New folder")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-            .show(ctx, |ui| {
-                ui.weak(format!("In {}", self.current.display()));
-                let field = ui.add(
-                    egui::TextEdit::singleline(&mut dialog.name)
-                        .hint_text("Folder name")
-                        .desired_width(300.),
-                );
-                if !field.has_focus() && !field.lost_focus() {
-                    field.request_focus();
-                }
-                if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    create = true;
-                }
-                if field.changed() {
-                    dialog.error = None;
-                }
-                if let Some(error) = &dialog.error {
-                    ui.colored_label(ui.visuals().error_fg_color, error);
-                }
-                ui.add_space(4.);
-                ui.horizontal(|ui| {
-                    create |= ui
-                        .add_enabled(!dialog.name.trim().is_empty(), egui::Button::new("Create"))
-                        .clicked();
-                    cancel = ui.button("Cancel").clicked();
-                });
-            });
-        if !open || cancel || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.new_folder = None;
-            return;
-        }
-        if create {
-            match filesystem::create_directory(&self.current, &dialog.name) {
+        let info = format!("In {}", self.current.display());
+        match name_dialog(
+            ctx,
+            "New folder",
+            &info,
+            "Folder name",
+            "Create",
+            &mut dialog.name,
+            &mut dialog.error,
+        ) {
+            Answer::None => {}
+            Answer::Cancel => self.new_folder = None,
+            Answer::Confirm => match filesystem::create_directory(&self.current, &dialog.name) {
                 Ok(path) => {
                     self.new_folder = None;
                     self.refresh();
-                    self.selected = Some(path);
+                    self.selected = Selection::only(path);
                 }
                 Err(e) => dialog.error = Some(e),
+            },
+        }
+    }
+
+    /// Asks for the zip file's name, then packs the entries into it, in the
+    /// open folder, in the background.
+    fn zip_window(&mut self, ctx: &egui::Context) {
+        let Some(dialog) = &mut self.zip else {
+            return;
+        };
+        let info = match &dialog.paths[..] {
+            [one] => format!(
+                "\"{}\" in {}",
+                one.file_name().unwrap_or_default().to_string_lossy(),
+                self.current.display()
+            ),
+            many => format!("{} items in {}", many.len(), self.current.display()),
+        };
+        match name_dialog(
+            ctx,
+            "Add to zip",
+            &info,
+            "File name",
+            "Create",
+            &mut dialog.name,
+            &mut dialog.error,
+        ) {
+            Answer::None => {}
+            Answer::Cancel => self.zip = None,
+            Answer::Confirm => {
+                let mut name = dialog.name.trim().to_string();
+                if !name.to_lowercase().ends_with(".zip") {
+                    name.push_str(".zip");
+                }
+                let target = self.current.join(&name);
+                if name.contains('/') || name == ".zip" {
+                    dialog.error = Some("A file name can't contain \"/\".".into());
+                } else if std::fs::symlink_metadata(&target).is_ok() {
+                    dialog.error = Some(format!("\"{name}\" already exists."));
+                } else {
+                    let paths = std::mem::take(&mut dialog.paths);
+                    self.zip = None;
+                    self.start_job(ctx, format!("Creating \"{name}\"…"), move || {
+                        fileops::zip(&paths, &target).map(|zip| vec![zip])
+                    });
+                }
             }
         }
     }
@@ -895,7 +996,7 @@ impl Explorer {
         }
         self.current = path;
         self.location = self.current.to_string_lossy().into();
-        self.selected = None;
+        self.selected = Selection::default();
         self.message = None;
         self.expand_current();
         self.reveal = true;
@@ -941,7 +1042,8 @@ impl Explorer {
     }
 
     /// A favorite: a shortcut that opens its folder, which is then shown and
-    /// selected in the Devices tree; it never expands itself.
+    /// selected in the Devices tree; it never expands itself. Added ones can
+    /// be removed from their context menu.
     fn favorite(&mut self, ui: &mut egui::Ui, path: &Path, label: &str, kind: tree::Kind) {
         let row = tree::show(
             ui,
@@ -956,9 +1058,34 @@ impl Explorer {
             },
         );
         let clicked = row.navigate || row.toggle;
-        row.response.on_hover_text(path.display().to_string());
+        let mut remove = false;
+        let response = row.response.on_hover_text(path.display().to_string());
+        if !self.favorites.is_fixed(path) {
+            response.context_menu(|ui| {
+                ui.set_min_width(220.);
+                if menu_item(ui, style::UNFAVORITE, "Remove from favorites", "").clicked() {
+                    remove = true;
+                    ui.close();
+                }
+            });
+        }
         if clicked {
             self.navigate(path.into(), true);
+        }
+        if remove {
+            self.set_favorite(path, false);
+        }
+    }
+
+    /// Adds `path` to the favorites or removes it, and saves them.
+    fn set_favorite(&mut self, path: &Path, favorite: bool) {
+        let saved = if favorite {
+            self.favorites.add(path)
+        } else {
+            self.favorites.remove(path)
+        };
+        if let Err(e) = saved {
+            self.message = Some(e);
         }
     }
 
@@ -1080,20 +1207,27 @@ impl Explorer {
     /// What a click in the file list does: select the row, open a folder,
     /// open a file on double-click.
     fn table_clicked(&mut self, ctx: &egui::Context, clicked: TableClick) {
-        if let Some(path) = clicked.selected {
-            // An empty path: a click next to the rows.
-            self.selected = (!path.as_os_str().is_empty()).then_some(path);
+        if let Some(selection) = clicked.selection {
+            self.selected = selection;
         }
         match clicked.action {
-            Some(Action::Copy(path)) => self.copy(ctx, vec![path], false),
-            Some(Action::Cut(path)) => self.copy(ctx, vec![path], true),
+            Some(Action::Copy(paths)) => self.copy(ctx, paths, false),
+            Some(Action::Cut(paths)) => self.copy(ctx, paths, true),
             Some(Action::Paste) => self.paste(ctx, self.clipboard.clone()),
-            Some(Action::Delete(path)) => self.delete(ctx, vec![path]),
+            Some(Action::Delete(paths)) => self.delete(ctx, paths),
+            Some(Action::Zip(paths)) => {
+                self.zip = Some(ZipDialog {
+                    name: fileops::zip_name(&paths, &self.current),
+                    paths,
+                    error: None,
+                })
+            }
             Some(Action::Properties(path)) => {
                 self.properties = Some(Properties { path, error: None })
             }
             Some(Action::Extract(path)) => self.extract(ctx, path),
             Some(Action::NewFolder) => self.new_folder = Some(NewFolder::default()),
+            Some(Action::Favorite(path, favorite)) => self.set_favorite(&path, favorite),
             None => {}
         }
         if let Some(path) = clicked.navigate {
@@ -1142,9 +1276,7 @@ impl Explorer {
 
     /// Moves `paths` to the trash, in the background.
     fn delete(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>) {
-        if self.selected.as_ref().is_some_and(|s| paths.contains(s)) {
-            self.selected = None;
-        }
+        self.selected.remove(&paths);
         self.start_job(ctx, "Moving to the trash…".into(), move || {
             fileops::trash(&paths).map(|()| Vec::new())
         });
@@ -1195,7 +1327,7 @@ impl Explorer {
         for result in finished {
             self.refresh();
             match result {
-                Ok(paths) => self.selected = paths.into_iter().next(),
+                Ok(paths) => self.selected = Selection::of(paths),
                 Err(error) => self.message = Some(error),
             }
         }
@@ -1211,8 +1343,9 @@ impl Explorer {
         for event in events {
             match event {
                 egui::Event::Copy | egui::Event::Cut => {
-                    if let Some(path) = self.selected.clone() {
-                        self.copy(ctx, vec![path], event == egui::Event::Cut);
+                    let paths = self.selected.paths().to_vec();
+                    if !paths.is_empty() {
+                        self.copy(ctx, paths, event == egui::Event::Cut);
                     }
                 }
                 egui::Event::Key {
@@ -1220,8 +1353,9 @@ impl Explorer {
                     pressed: true,
                     ..
                 } => {
-                    if let Some(path) = self.selected.clone() {
-                        self.delete(ctx, vec![path]);
+                    let paths = self.selected.paths().to_vec();
+                    if !paths.is_empty() {
+                        self.delete(ctx, paths);
                     }
                 }
                 // Files copied here, or in another file manager.
@@ -1308,6 +1442,7 @@ impl eframe::App for Explorer {
         self.poll_update(&ctx);
         self.error_window(&ctx);
         self.new_folder_window(&ctx);
+        self.zip_window(&ctx);
         self.usage_window(&ctx);
         self.properties_window(&ctx);
         self.picker_window(&ctx);
@@ -1419,6 +1554,14 @@ impl eframe::App for Explorer {
                             "Downloads",
                             tree::Kind::Folder(self.folder_icons.get(&self.downloads)),
                         );
+                        for path in self.favorites.added().to_vec() {
+                            let label = path.file_name().map_or_else(
+                                || path.display().to_string(),
+                                |name| name.to_string_lossy().into(),
+                            );
+                            let kind = tree::Kind::Folder(self.folder_icons.get(&path));
+                            self.favorite(ui, &path, &label, kind);
+                        }
                         ui.add_space(16.);
                         tree::heading(ui, "DEVICES");
                         for device in self.devices.clone() {
@@ -1450,6 +1593,7 @@ impl eframe::App for Explorer {
                     Some(&search.dir),
                     !self.clipboard.is_empty(),
                     &self.folder_icons,
+                    &self.favorites,
                 );
                 self.table_clicked(&ctx, clicked);
                 return;
@@ -1478,6 +1622,7 @@ impl eframe::App for Explorer {
                         None,
                         !self.clipboard.is_empty(),
                         &self.folder_icons,
+                        &self.favorites,
                     );
                     self.table_clicked(&ctx, clicked);
                 }
@@ -1489,7 +1634,8 @@ impl eframe::App for Explorer {
 /// Rows clicked in the file list.
 #[derive(Default)]
 struct TableClick {
-    selected: Option<PathBuf>,
+    /// What is selected now.
+    selection: Option<Selection>,
     navigate: Option<PathBuf>,
     open: Option<PathBuf>,
     action: Option<Action>,
@@ -1497,13 +1643,17 @@ struct TableClick {
 
 /// A context menu choice.
 enum Action {
-    Copy(PathBuf),
-    Cut(PathBuf),
+    Copy(Vec<PathBuf>),
+    Cut(Vec<PathBuf>),
     Paste,
-    Delete(PathBuf),
+    Delete(Vec<PathBuf>),
+    /// Ask for a zip file name, then pack these into it.
+    Zip(Vec<PathBuf>),
     Properties(PathBuf),
     Extract(PathBuf),
     NewFolder,
+    /// Add the folder to the favorites (true) or remove it (false).
+    Favorite(PathBuf, bool),
 }
 
 /// A context menu entry with an icon and, if given, its shortcut.
@@ -1517,7 +1667,13 @@ fn menu_item(
 }
 
 /// The context menu of a file or folder in the list.
-fn entry_menu(ui: &mut egui::Ui, entry: &Entry, can_paste: bool, clicked: &mut TableClick) {
+fn entry_menu(
+    ui: &mut egui::Ui,
+    entry: &Entry,
+    can_paste: bool,
+    favorites: &config::Favorites,
+    clicked: &mut TableClick,
+) {
     ui.set_min_width(220.);
     let path = || entry.path.clone();
     let (icon, label) = if entry.kind == "Program" {
@@ -1535,14 +1691,28 @@ fn entry_menu(ui: &mut egui::Ui, entry: &Entry, can_paste: bool, clicked: &mut T
     }
     ui.separator();
     if menu_item(ui, style::CUT, "Cut", "Ctrl+X").clicked() {
-        clicked.action = Some(Action::Cut(path()));
+        clicked.action = Some(Action::Cut(vec![path()]));
         ui.close();
     }
     if menu_item(ui, style::COPY, "Copy", "Ctrl+C").clicked() {
-        clicked.action = Some(Action::Copy(path()));
+        clicked.action = Some(Action::Copy(vec![path()]));
         ui.close();
     }
     paste_button(ui, can_paste, clicked);
+    // Home and Downloads are always favorites.
+    if entry.directory && !favorites.is_fixed(&entry.path) {
+        ui.separator();
+        let favorite = favorites.contains(&entry.path);
+        let (icon, label) = if favorite {
+            (style::UNFAVORITE, "Remove from favorites")
+        } else {
+            (style::FAVORITE, "Add to favorites")
+        };
+        if menu_item(ui, icon, label, "").clicked() {
+            clicked.action = Some(Action::Favorite(path(), !favorite));
+            ui.close();
+        }
+    }
     if !entry.directory
         && let Some((_, folder)) = fileops::archive(&entry.path)
     {
@@ -1552,17 +1722,49 @@ fn entry_menu(ui: &mut egui::Ui, entry: &Entry, can_paste: bool, clicked: &mut T
             ui.close();
         }
     }
+    if menu_item(ui, style::ZIP, "Add to zip…", "").clicked() {
+        clicked.action = Some(Action::Zip(vec![path()]));
+        ui.close();
+    }
     ui.separator();
     if menu_item(ui, style::DELETE, "Delete", "Del")
         .on_hover_text("Move to the trash")
         .clicked()
     {
-        clicked.action = Some(Action::Delete(path()));
+        clicked.action = Some(Action::Delete(vec![path()]));
         ui.close();
     }
     ui.separator();
     if menu_item(ui, style::PROPERTIES, "Properties", "").clicked() {
         clicked.action = Some(Action::Properties(path()));
+        ui.close();
+    }
+}
+
+/// The context menu of several selected entries.
+fn selection_menu(ui: &mut egui::Ui, paths: &[PathBuf], clicked: &mut TableClick) {
+    ui.set_min_width(220.);
+    ui.weak(format!("{} items", paths.len()));
+    ui.separator();
+    if menu_item(ui, style::CUT, "Cut", "Ctrl+X").clicked() {
+        clicked.action = Some(Action::Cut(paths.to_vec()));
+        ui.close();
+    }
+    if menu_item(ui, style::COPY, "Copy", "Ctrl+C").clicked() {
+        clicked.action = Some(Action::Copy(paths.to_vec()));
+        ui.close();
+    }
+    ui.separator();
+    if menu_item(ui, style::ZIP, "Add to zip…", "").clicked() {
+        clicked.action = Some(Action::Zip(paths.to_vec()));
+        ui.close();
+    }
+    ui.separator();
+    if menu_item(ui, style::DELETE, "Delete", "Del")
+        .on_hover_text("Move them to the trash")
+        .clicked()
+    {
+        clicked.action = Some(Action::Delete(paths.to_vec()));
         ui.close();
     }
 }
@@ -1582,14 +1784,16 @@ fn paste_button(ui: &mut egui::Ui, can_paste: bool, clicked: &mut TableClick) {
 /// The file list. With `root` (search results), a Folder column shows where
 /// each entry is, relative to it. `id` keeps column widths apart for the two
 /// layouts.
+#[allow(clippy::too_many_arguments)]
 fn file_table(
     ui: &mut egui::Ui,
     id: &str,
     entries: &[Entry],
-    selected: &Option<PathBuf>,
+    selected: &Selection,
     root: Option<&Path>,
     can_paste: bool,
     folder_icons: &config::FolderIcons,
+    favorites: &config::Favorites,
 ) -> TableClick {
     let mut clicked = TableClick::default();
     // Behind the rows: a click on empty space clears the selection, a right
@@ -1600,8 +1804,11 @@ fn file_table(
         egui::Sense::click(),
     );
     if background.clicked() {
-        clicked.selected = Some(PathBuf::new());
+        clicked.selection = Some(Selection::default());
     }
+    // In list order, for Shift+click ranges.
+    let list: Vec<PathBuf> = entries.iter().map(|e| e.path.clone()).collect();
+    let (ctrl, shift) = ui.input(|i| (i.modifiers.command, i.modifiers.shift));
     background.context_menu(|ui| {
         ui.set_min_width(220.);
         paste_button(ui, can_paste, &mut clicked);
@@ -1648,7 +1855,7 @@ fn file_table(
         .body(|body| {
             body.rows(28., entries.len(), |mut row| {
                 let entry = &entries[row.index()];
-                row.set_selected(selected.as_ref() == Some(&entry.path));
+                row.set_selected(selected.contains(&entry.path));
                 row.col(|ui| {
                     ui.add_space(2.);
                     tree::icon(
@@ -1695,15 +1902,32 @@ fn file_table(
                     );
                 });
                 let response = row.response();
-                if response.secondary_clicked() {
-                    clicked.selected = Some(entry.path.clone());
+                // Right-clicking one of several selected entries keeps them
+                // all; any other entry is selected alone.
+                let several = selected.len() > 1 && selected.contains(&entry.path);
+                if response.secondary_clicked() && !several {
+                    clicked.selection = Some(Selection::only(entry.path.clone()));
                 }
-                response.context_menu(|ui| entry_menu(ui, entry, can_paste, &mut clicked));
-                if response.clicked() {
-                    clicked.selected = Some(entry.path.clone());
-                    if entry.directory {
-                        clicked.navigate = Some(entry.path.clone());
+                response.context_menu(|ui| {
+                    if several {
+                        selection_menu(ui, selected.paths(), &mut clicked)
+                    } else {
+                        entry_menu(ui, entry, can_paste, favorites, &mut clicked)
                     }
+                });
+                if response.clicked() {
+                    let mut selection = selected.clone();
+                    if ctrl {
+                        selection.toggle(&entry.path);
+                    } else if shift {
+                        selection.extend_to(&list, &entry.path);
+                    } else {
+                        selection = Selection::only(entry.path.clone());
+                        if entry.directory {
+                            clicked.navigate = Some(entry.path.clone());
+                        }
+                    }
+                    clicked.selection = Some(selection);
                 }
                 if response.double_clicked() && !entry.directory {
                     clicked.open = Some(entry.path.clone());

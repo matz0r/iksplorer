@@ -190,8 +190,95 @@ pub fn extract(path: &Path) -> Result<PathBuf, String> {
     }
 }
 
+/// The zip file name offered for packing `paths` into a zip in `dir`: a
+/// single entry's own name, as "Photos.zip" for a folder and "notes.zip"
+/// for "notes.txt", otherwise the name of `dir`. Numbered if that is taken.
+pub fn zip_name(paths: &[PathBuf], dir: &Path) -> String {
+    let stem = match paths {
+        [one] => {
+            let name = one.file_name().unwrap_or_default().to_string_lossy();
+            if fs::metadata(one).is_ok_and(|m| m.is_dir()) {
+                name.into_owned()
+            } else {
+                split_extension(&name).0.to_string()
+            }
+        }
+        _ => dir
+            .file_name()
+            .map_or("archive".into(), |n| n.to_string_lossy().into_owned()),
+    };
+    free_name(dir, &format!("{stem}.zip"))
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Packs `paths` (files, and folders with everything in them) into the new
+/// zip file `target`. They are stored relative to the folder they share, so
+/// entries of one folder are at the top of the archive.
+pub fn zip(paths: &[PathBuf], target: &Path) -> Result<PathBuf, String> {
+    let name = target.file_name().unwrap_or_default().to_string_lossy();
+    if fs::symlink_metadata(target).is_ok() {
+        return Err(format!("\"{name}\" already exists."));
+    }
+    let base = common_parent(paths).ok_or("Nothing to zip.")?;
+    // "./" so names starting with "-" aren't taken for options; both tools
+    // leave it out of the archive.
+    let relative: Vec<PathBuf> = paths
+        .iter()
+        .map(|p| Path::new(".").join(p.strip_prefix(&base).unwrap_or(p)))
+        .collect();
+    let mut zip = Command::new("zip");
+    zip.current_dir(&base)
+        .args(["-q", "-r", "-y"])
+        .arg(target)
+        .args(&relative);
+    let result = match zip.output() {
+        // Without zip: Python's zipfile, usually there.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => run(Command::new("python3")
+            .current_dir(&base)
+            .args(["-c", ZIP_PY])
+            .arg(target)
+            .args(&relative)),
+        output => finish(output),
+    };
+    result.map(|()| target.to_path_buf()).map_err(|e| {
+        let _ = fs::remove_file(target);
+        format!("Creating \"{name}\" failed: {e}")
+    })
+}
+
+/// Python's `zipfile -c` would store only the last part of each path.
+const ZIP_PY: &str = "import os, sys, zipfile
+target, *names = sys.argv[1:]
+with zipfile.ZipFile(target, 'x', zipfile.ZIP_DEFLATED) as z:
+    for name in names:
+        z.write(name)
+        if os.path.isdir(name) and not os.path.islink(name):
+            for root, dirs, files in os.walk(name):
+                for entry in dirs + files:
+                    z.write(os.path.join(root, entry))
+";
+
+/// The folder that contains all of `paths`.
+fn common_parent(paths: &[PathBuf]) -> Option<PathBuf> {
+    let mut base = paths.first()?.parent()?.to_path_buf();
+    for path in paths {
+        while !path.starts_with(&base) || *path == base {
+            base = base.parent()?.to_path_buf();
+        }
+    }
+    Some(base)
+}
+
 fn run(command: &mut Command) -> Result<(), String> {
-    let output = command.output().map_err(|e| e.to_string())?;
+    finish(command.output())
+}
+
+/// Success, or the last line the program wrote to stderr.
+fn finish(output: io::Result<std::process::Output>) -> Result<(), String> {
+    let output = output.map_err(|e| e.to_string())?;
     if output.status.success() {
         Ok(())
     } else {
@@ -275,6 +362,60 @@ mod tests {
         assert_eq!(folder("x.tgz"), Some((Archive::Tar, "x".into())));
         assert_eq!(folder("notes.txt"), None);
         assert_eq!(folder(".zip"), None);
+    }
+
+    /// Lists a zip file's entries, with Python's zipfile.
+    fn zip_entries(file: &Path) -> Vec<String> {
+        let output = Command::new("python3")
+            .args(["-c", "import sys, zipfile; print('\\n'.join(sorted(zipfile.ZipFile(sys.argv[1]).namelist())))"])
+            .arg(file)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[test]
+    fn zips_entries_relative_to_their_folder() {
+        let dir = temp("zip");
+        fs::create_dir_all(dir.join("in/sub/deeper")).unwrap();
+        fs::write(dir.join("in/sub/deeper/a.txt"), "a").unwrap();
+        fs::write(dir.join("in/-b"), "b").unwrap();
+        fs::write(dir.join("in/c"), "c").unwrap();
+        let paths = [dir.join("in/sub"), dir.join("in/-b")];
+        assert_eq!(zip_name(&paths, &dir.join("in")), "in.zip");
+        assert_eq!(zip_name(&paths[..1], &dir.join("in")), "sub.zip");
+        assert_eq!(zip_name(&[dir.join("in/c")], &dir.join("in")), "c.zip");
+        assert_eq!(
+            zip_name(&[dir.join("in/backup.tar.gz")], &dir.join("in")),
+            "backup.zip"
+        );
+        let target = dir.join("in/in.zip");
+        assert_eq!(zip(&paths, &target).unwrap(), target);
+        let expected = ["-b", "sub/", "sub/deeper/", "sub/deeper/a.txt"];
+        assert_eq!(zip_entries(&target), expected);
+        assert_eq!(zip_name(&paths, &dir.join("in")), "in (2).zip");
+        assert!(zip(&paths, &target).unwrap_err().contains("already exists"));
+        // The Python fallback stores the same paths.
+        let fallback = dir.join("fallback.zip");
+        run(Command::new("python3")
+            .current_dir(dir.join("in"))
+            .args(["-c", ZIP_PY])
+            .arg(&fallback)
+            .args(["./sub", "./-b"]))
+        .unwrap();
+        assert_eq!(zip_entries(&fallback), expected);
+        // From different folders: relative to the one they share.
+        let target = dir.join("mixed.zip");
+        zip(
+            &[dir.join("in/sub/deeper/a.txt"), dir.join("in/c")],
+            &target,
+        )
+        .unwrap();
+        assert_eq!(zip_entries(&target), ["c", "sub/deeper/a.txt"]);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
