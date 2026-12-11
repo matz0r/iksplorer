@@ -377,7 +377,7 @@ pub fn note(ui: &mut egui::Ui, depth: usize, text: &str) -> egui::Response {
     .inner
 }
 
-// Folders: yellow, comic style (flat fills, dark outline), seen from the
+// Folders: yellow, soft flat (gradients, no outlines), seen from the
 // front, like the folder emoji but upright.
 const FOLDER: egui::ImageSource = egui::include_image!("../assets/icons/folder.svg");
 const FOLDER_OPEN: egui::ImageSource = egui::include_image!("../assets/icons/folder-open.svg");

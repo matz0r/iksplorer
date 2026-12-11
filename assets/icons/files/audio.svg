@@ -1,12 +1,18 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" stroke-linecap="round" stroke-linejoin="round">
-  <!-- audio: comic style like the folders; written by assets/make_file_icons.py -->
-  <defs><clipPath id="page"><path d="M6.5 3h8L19 7.5v12a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 5 19.5v-15A1.5 1.5 0 0 1 6.5 3z"/></clipPath></defs>
-  <path fill="#f07aa6" d="M6.5 3h8L19 7.5v12a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 5 19.5v-15A1.5 1.5 0 0 1 6.5 3z"/>
+  <!-- audio: soft flat like the folders; written by assets/make_file_icons.py -->
+  <defs>
+    <clipPath id="page"><path d="M6.5 3h8L19 7.5v12a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 5 19.5v-15A1.5 1.5 0 0 1 6.5 3z"/></clipPath>
+    <linearGradient id="fill" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#f590b6"/><stop offset="1" stop-color="#ea6797"/></linearGradient>
+    <linearGradient id="light" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".28"/><stop offset=".5" stop-color="#fff" stop-opacity="0"/></linearGradient>
+  </defs>
+  <path fill="url(#fill)" d="M6.5 3h8L19 7.5v12a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 5 19.5v-15A1.5 1.5 0 0 1 6.5 3z"/>
   <g clip-path="url(#page)">
     <path fill="none" stroke="#fff" stroke-width="1.6" d="M11 17V10.5l4.5-1.2v6"/>
     <ellipse cx="9.6" cy="17.2" rx="1.8" ry="1.4" fill="#fff"/>
     <ellipse cx="14.1" cy="15.6" rx="1.8" ry="1.4" fill="#fff"/>
+    <path fill="url(#light)" d="M0 0h24v24H0z"/>
+    <path fill="#000" opacity=".12" d="M14.5 3v3.4a1.6 1.6 0 0 0 1.6 1.6H19v.6h-3.2a2 2 0 0 1-2-2V3z"/>
   </g>
-  <path fill="#c94d7d" stroke="#5c3d06" stroke-width="1.5" d="M14.5 3v3a1.5 1.5 0 0 0 1.5 1.5h3"/>
-  <path fill="none" stroke="#5c3d06" stroke-width="1.5" d="M6.5 3h8L19 7.5v12a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 5 19.5v-15A1.5 1.5 0 0 1 6.5 3z"/>
+  <path fill="none" stroke="#cc4f82" stroke-width=".8" d="M6.5 3h8L19 7.5v12a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 5 19.5v-15A1.5 1.5 0 0 1 6.5 3z"/>
+  <path fill="#c4467a" d="M14.5 3v3a1.5 1.5 0 0 0 1.5 1.5h3z"/>
 </svg>
