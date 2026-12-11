@@ -766,8 +766,7 @@ impl Explorer {
     /// Back, Forward, Up and Refresh, then the actions on the current folder.
     fn navigation_buttons(&mut self, ui: &mut egui::Ui) {
         if style::icon_button(ui, style::BACK, self.history_index > 0, "Back").clicked() {
-            self.history_index -= 1;
-            self.navigate(self.history[self.history_index].clone(), false);
+            self.go_back();
         }
         let forward = self.history_index + 1 < self.history.len();
         if style::icon_button(ui, style::FORWARD, forward, "Forward").clicked() {
@@ -874,6 +873,13 @@ impl Explorer {
     fn expand_current(&mut self) {
         for path in self.current.ancestors() {
             self.expanded.insert(path.into());
+        }
+    }
+
+    fn go_back(&mut self) {
+        if self.history_index > 0 {
+            self.history_index -= 1;
+            self.navigate(self.history[self.history_index].clone(), false);
         }
     }
 
@@ -1294,8 +1300,11 @@ impl eframe::App for Explorer {
                 self.cache.insert(loaded.path, loaded.result);
             }
         }
-        self.request(&self.current.clone(), ui.ctx());
         let ctx = ui.ctx().clone();
+        if ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Extra1)) {
+            self.go_back();
+        }
+        self.request(&self.current.clone(), &ctx);
         self.poll_update(&ctx);
         self.error_window(&ctx);
         self.new_folder_window(&ctx);
@@ -1824,8 +1833,10 @@ mod tests {
         for path in ["/", "/tmp", "/tmp/parent", "/tmp/parent/child"] {
             assert!(app.expanded.contains(Path::new(path)));
         }
-        app.history_index = 0;
-        app.navigate(app.history[0].clone(), false);
+        app.go_back();
+        assert_eq!(app.current, app.home);
+        app.go_back();
+        assert_eq!(app.history_index, 0);
         app.navigate(PathBuf::from("/var"), true);
         assert_eq!(app.history.len(), 2);
         assert_eq!(app.history[1], PathBuf::from("/var"));
