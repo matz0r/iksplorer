@@ -19,6 +19,10 @@ ureq = { version = "3", default-features = false, features = ["rustls"] }
 # Unpacks the .tar.gz release for the update
 flate2 = { version = "1.1.10", default-features = false, features = ["rust_backend"] }
 tar = { version = "0.4.46", default-features = false }
+# libc: system calls (SMB, rename, file copies); libloading: the optional
+# system Samba library for direct SMB browsing.
+libc = "0.2"
+libloading = "0.8"
 
 [profile.release]
 lto = true
