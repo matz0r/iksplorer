@@ -305,29 +305,9 @@ impl Session<'_> {
         file.close()
     }
 
-    pub(super) fn create_file(
-        &self,
-        url: &str,
-        input: &mut impl Read,
-        progress: &mut Progress,
-    ) -> io::Result<()> {
-        progress.check_cancelled()?;
-        let mut file = self.open(url, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL)?;
-        let result = progress.copy(input, &mut file).and(file.close());
-        if result.is_err() {
-            let _ = self.remove_file(url);
-        }
-        // Once the file was created, a later error must not trigger a retry
-        // under a numbered name as though creation had collided.
-        result
-            .map_err(|error| {
-                if error.kind() == io::ErrorKind::AlreadyExists {
-                    io::Error::other(error)
-                } else {
-                    error
-                }
-            })
-            .map(|_| ())
+    /// Creates a new file for writing; fails if the name is taken.
+    pub(super) fn create_new(&self, url: &str) -> io::Result<RemoteHandle<'_>> {
+        self.open(url, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL)
     }
 
     pub(super) fn create_directory(&self, url: &str) -> io::Result<()> {
@@ -370,7 +350,7 @@ pub(super) struct RemoteHandle<'a> {
 }
 
 impl RemoteHandle<'_> {
-    fn close(mut self) -> io::Result<()> {
+    pub(super) fn close(mut self) -> io::Result<()> {
         self.close_handle()
     }
 

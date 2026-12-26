@@ -3,7 +3,7 @@
 use super::smb::{self, Entry, Session};
 use crate::{fileops, transfers::Progress};
 use std::{
-    ffi::OsString,
+    ffi::OsStr,
     fs::{self, OpenOptions},
     io,
     os::unix::{
@@ -63,10 +63,16 @@ impl Selection {
             self.entries
                 .iter()
                 .map(|entry| {
-                    let source = child(&self.folder.url, &entry.name);
-                    let copied =
-                        download_entry(session, &source, entry, destination, true, progress)
-                            .map_err(|error| transfer_error(&entry.name, error))?;
+                    let item = (child(&self.folder.url, &entry.name), entry.clone());
+                    let copied = copy_item(
+                        session,
+                        &Local,
+                        &item,
+                        &destination.to_path_buf(),
+                        true,
+                        progress,
+                    )
+                    .map_err(|error| transfer_error(&entry.name, error))?;
                     progress.item_done();
                     Ok(copied)
                 })
@@ -151,7 +157,8 @@ impl Folder {
                 let name = source
                     .file_name()
                     .ok_or_else(|| format!("Cannot copy {}", source.display()))?;
-                upload_entry(session, source, &self.url, name.as_bytes(), true, progress)
+                let item = (source.clone(), name.as_bytes().to_vec());
+                copy_item(&Local, session, &item, &self.url, true, progress)
                     .map_err(|error| transfer_error(name.as_bytes(), error))?;
                 progress.item_done();
             }
@@ -183,61 +190,13 @@ impl Folder {
         source.folder.session(|from| {
             self.session(|to| {
                 for entry in &source.entries {
-                    let url = child(&source.folder.url, &entry.name);
-                    copy_remote_entry(from, to, &url, entry, &self.url, true, progress)
+                    let item = (child(&source.folder.url, &entry.name), entry.clone());
+                    copy_item(from, to, &item, &self.url, true, progress)
                         .map_err(|error| transfer_error(&entry.name, error))?;
                     progress.item_done();
                 }
                 Ok(())
             })
-        })
-    }
-}
-
-fn copy_remote_entry(
-    from: &Session<'_>,
-    to: &Session<'_>,
-    source: &str,
-    entry: &Entry,
-    directory: &str,
-    numbered: bool,
-    progress: &mut Progress,
-) -> io::Result<()> {
-    progress.check_cancelled()?;
-    progress.current(std::ffi::OsStr::from_bytes(&entry.name));
-    if entry.reparse {
-        return Err(io::Error::other(
-            "Copying SMB links and reparse points is unsupported.",
-        ));
-    }
-    if entry.directory {
-        let contents = from.list(source)?;
-        let target = create_named(&entry.name, numbered, |name| {
-            progress.check_cancelled()?;
-            let url = child(directory, name);
-            to.create_directory(&url)?;
-            Ok(url)
-        })?;
-        let result = contents.iter().try_for_each(|item| {
-            copy_remote_entry(
-                from,
-                to,
-                &child(source, &item.name),
-                item,
-                &target,
-                false,
-                progress,
-            )
-        });
-        if result.is_err() {
-            let _ = to.remove_directory(&target);
-        }
-        result
-    } else {
-        let mut input = from.open_read(source)?;
-        create_named(&entry.name, numbered, |name| {
-            progress.check_cancelled()?;
-            to.create_file(&child(directory, name), &mut input, progress)
         })
     }
 }
@@ -276,118 +235,229 @@ fn child(folder: &str, name: &[u8]) -> String {
     url
 }
 
-fn download_entry(
-    session: &Session<'_>,
-    source: &str,
-    entry: &Entry,
-    directory: &Path,
-    numbered: bool,
-    progress: &mut Progress,
-) -> io::Result<PathBuf> {
-    progress.check_cancelled()?;
-    progress.current(std::ffi::OsStr::from_bytes(&entry.name));
-    if entry.reparse {
-        return Err(io::Error::other(
-            "Copying SMB links and reparse points is unsupported.",
-        ));
-    }
-    let join = |name| directory.join(OsString::from_vec(name));
-    if entry.directory {
-        let contents = session.list(source)?;
-        let target = create_named(&entry.name, numbered, |name| {
-            progress.check_cancelled()?;
-            let path = join(name.to_vec());
-            fs::create_dir(&path)?;
-            Ok(path)
-        })?;
-        let result = contents.iter().try_for_each(|item| {
-            download_entry(
-                session,
-                &child(source, &item.name),
-                item,
-                &target,
-                false,
-                progress,
-            )
-            .map(|_| ())
-        });
-        if let Err(error) = result {
-            let _ = fs::remove_dir(&target);
-            return Err(error);
-        }
-        Ok(target)
-    } else {
-        let (target, mut file) = create_named(&entry.name, numbered, |name| {
-            progress.check_cancelled()?;
-            let path = join(name.to_vec());
-            let file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)?;
-            Ok((path, file))
-        })?;
-        let written = session.read_to(source, &mut progress.writer(&mut file));
-        if let Err(error) = written {
-            drop(file);
-            let _ = fs::remove_file(&target);
-            return Err(error);
-        }
-        Ok(target)
+/// Where a copy reads from: local files, or an SMB session.
+trait Source {
+    type Item;
+    fn name<'a>(&self, item: &'a Self::Item) -> &'a [u8];
+    /// Whether the item is a folder; an error for what cannot be copied.
+    fn is_folder(&self, item: &Self::Item) -> io::Result<bool>;
+    fn children(&self, folder: &Self::Item) -> io::Result<Vec<Self::Item>>;
+    fn open(&self, file: &Self::Item) -> io::Result<Box<dyn io::Read + '_>>;
+}
+
+/// Where a copy writes to. Nothing is ever replaced: creating an item whose
+/// name is taken fails with `AlreadyExists`.
+trait Target {
+    /// A local path or an SMB URL.
+    type Location;
+    fn create_folder(&self, parent: &Self::Location, name: &[u8]) -> io::Result<Self::Location>;
+    fn create_file(
+        &self,
+        parent: &Self::Location,
+        name: &[u8],
+    ) -> io::Result<(Self::Location, Box<dyn Output + '_>)>;
+    /// Removes a folder this copy created, if it is still empty.
+    fn remove_folder(&self, folder: &Self::Location);
+    /// Removes a file this copy created.
+    fn remove_file(&self, file: &Self::Location);
+}
+
+/// A file being written, which reports errors when it is closed.
+trait Output: io::Write {
+    fn finish(self: Box<Self>) -> io::Result<()>;
+}
+
+impl Output for fs::File {
+    fn finish(self: Box<Self>) -> io::Result<()> {
+        Ok(())
     }
 }
 
-fn upload_entry(
-    session: &Session<'_>,
-    source: &Path,
-    directory: &str,
-    name: &[u8],
+impl Output for smb::RemoteHandle<'_> {
+    fn finish(self: Box<Self>) -> io::Result<()> {
+        self.close()
+    }
+}
+
+/// The local filesystem. An item is its path and its name.
+struct Local;
+
+impl Source for Local {
+    type Item = (PathBuf, Vec<u8>);
+
+    fn name<'a>(&self, item: &'a Self::Item) -> &'a [u8] {
+        &item.1
+    }
+
+    fn is_folder(&self, (path, _): &Self::Item) -> io::Result<bool> {
+        let metadata = fs::symlink_metadata(path)?;
+        if metadata.is_dir() || metadata.is_file() {
+            Ok(metadata.is_dir())
+        } else {
+            Err(io::Error::other(
+                "Copying symbolic links and special files to SMB is unsupported.",
+            ))
+        }
+    }
+
+    fn children(&self, (path, _): &Self::Item) -> io::Result<Vec<Self::Item>> {
+        fs::read_dir(path)?
+            .map(|entry| {
+                let entry = entry?;
+                Ok((entry.path(), entry.file_name().into_vec()))
+            })
+            .collect()
+    }
+
+    fn open(&self, (path, _): &Self::Item) -> io::Result<Box<dyn io::Read + '_>> {
+        // Do not follow a link or wait on a pipe put there since the check.
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::other(
+                "The source changed and is no longer a regular file.",
+            ));
+        }
+        Ok(Box::new(file))
+    }
+}
+
+impl Target for Local {
+    type Location = PathBuf;
+
+    fn create_folder(&self, parent: &PathBuf, name: &[u8]) -> io::Result<PathBuf> {
+        let path = parent.join(OsStr::from_bytes(name));
+        fs::create_dir(&path)?;
+        Ok(path)
+    }
+
+    fn create_file(
+        &self,
+        parent: &PathBuf,
+        name: &[u8],
+    ) -> io::Result<(PathBuf, Box<dyn Output + '_>)> {
+        let path = parent.join(OsStr::from_bytes(name));
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        Ok((path, Box::new(file)))
+    }
+
+    fn remove_folder(&self, folder: &PathBuf) {
+        let _ = fs::remove_dir(folder);
+    }
+
+    fn remove_file(&self, file: &PathBuf) {
+        let _ = fs::remove_file(file);
+    }
+}
+
+/// An SMB session. An item is its URL and its listing entry.
+impl Source for Session<'_> {
+    type Item = (String, Entry);
+
+    fn name<'a>(&self, item: &'a Self::Item) -> &'a [u8] {
+        &item.1.name
+    }
+
+    fn is_folder(&self, (_, entry): &Self::Item) -> io::Result<bool> {
+        if entry.reparse {
+            return Err(io::Error::other(
+                "Copying SMB links and reparse points is unsupported.",
+            ));
+        }
+        Ok(entry.directory)
+    }
+
+    fn children(&self, (url, _): &Self::Item) -> io::Result<Vec<Self::Item>> {
+        Ok(self
+            .list(url)?
+            .into_iter()
+            .map(|entry| (child(url, &entry.name), entry))
+            .collect())
+    }
+
+    fn open(&self, (url, _): &Self::Item) -> io::Result<Box<dyn io::Read + '_>> {
+        Ok(Box::new(self.open_read(url)?))
+    }
+}
+
+impl Target for Session<'_> {
+    type Location = String;
+
+    fn create_folder(&self, parent: &String, name: &[u8]) -> io::Result<String> {
+        let url = child(parent, name);
+        self.create_directory(&url)?;
+        Ok(url)
+    }
+
+    fn create_file(
+        &self,
+        parent: &String,
+        name: &[u8],
+    ) -> io::Result<(String, Box<dyn Output + '_>)> {
+        let url = child(parent, name);
+        let file = self.create_new(&url)?;
+        Ok((url, Box::new(file)))
+    }
+
+    fn remove_folder(&self, folder: &String) {
+        let _ = self.remove_directory(folder);
+    }
+
+    fn remove_file(&self, file: &String) {
+        let _ = Session::remove_file(self, file);
+    }
+}
+
+/// Copies `item` into `parent`, folders with everything in them. A taken name
+/// at the top gets a number when `numbered`; inside a new folder nothing is
+/// taken. On failure or cancel, what was copied completely stays, and the
+/// partial file is removed. Returns where the copy is.
+fn copy_item<S: Source, T: Target>(
+    source: &S,
+    target: &T,
+    item: &S::Item,
+    parent: &T::Location,
     numbered: bool,
     progress: &mut Progress,
-) -> io::Result<()> {
+) -> io::Result<T::Location> {
     progress.check_cancelled()?;
-    progress.current(std::ffi::OsStr::from_bytes(name));
-    let metadata = fs::symlink_metadata(source)?;
-    if metadata.is_dir() {
-        let mut children = fs::read_dir(source)?;
-        let target = create_named(name, numbered, |name| {
+    let name = source.name(item);
+    progress.current(OsStr::from_bytes(name));
+    if source.is_folder(item)? {
+        // List before creating the copy, so a copy into the same folder never
+        // lists itself.
+        let children = source.children(item)?;
+        let folder = create_named(name, numbered, |name| {
             progress.check_cancelled()?;
-            let url = child(directory, name);
-            session.create_directory(&url)?;
-            Ok(url)
+            target.create_folder(parent, name)
         })?;
-        let result = children.try_for_each(|item| {
-            let item = item?;
-            upload_entry(
-                session,
-                &item.path(),
-                &target,
-                item.file_name().as_bytes(),
-                false,
-                progress,
-            )
+        let result = children.iter().try_for_each(|child| {
+            copy_item(source, target, child, &folder, false, progress).map(drop)
         });
-        if result.is_err() {
-            let _ = session.remove_directory(&target);
+        if let Err(error) = result {
+            target.remove_folder(&folder);
+            return Err(error);
         }
-        result
-    } else if metadata.is_file() {
-        create_named(name, numbered, |name| {
-            progress.check_cancelled()?;
-            let mut input = OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                .open(source)?;
-            if !input.metadata()?.is_file() {
-                return Err(io::Error::other(
-                    "The source changed and is no longer a regular file.",
-                ));
-            }
-            session.create_file(&child(directory, name), &mut input, progress)
-        })
+        Ok(folder)
     } else {
-        Err(io::Error::other(
-            "Copying symbolic links and special files to SMB is unsupported.",
-        ))
+        let mut input = source.open(item)?;
+        let (file, mut output) = create_named(name, numbered, |name| {
+            progress.check_cancelled()?;
+            target.create_file(parent, name)
+        })?;
+        let result = progress
+            .copy(&mut input, &mut output)
+            .and_then(|_| output.finish());
+        if let Err(error) = result {
+            target.remove_file(&file);
+            return Err(error);
+        }
+        Ok(file)
     }
 }
 
@@ -443,6 +513,45 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(attempts, 1);
+    }
+
+    #[test]
+    fn copies_trees_with_numbered_names_and_cleans_up_failures() {
+        let root =
+            std::env::temp_dir().join(format!("iksplorer-transfer-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("src/sub")).unwrap();
+        fs::write(root.join("src/sub/file.txt"), b"hello").unwrap();
+        let item = (root.join("src"), b"src".to_vec());
+
+        // A copy into the same folder gets a new name and never copies itself.
+        let copy = copy_item(&Local, &Local, &item, &root, true, &mut Progress::silent()).unwrap();
+        assert_eq!(copy, root.join("src (2)"));
+        assert_eq!(
+            fs::read(root.join("src (2)/sub/file.txt")).unwrap(),
+            b"hello"
+        );
+        assert!(!root.join("src (2)/src (2)").exists());
+
+        // Links are refused, and the empty folder made for them is removed.
+        fs::create_dir(root.join("links")).unwrap();
+        std::os::unix::fs::symlink("src", root.join("links/link")).unwrap();
+        let links = (root.join("links"), b"links".to_vec());
+        let target = root.join("target");
+        fs::create_dir(&target).unwrap();
+        assert!(
+            copy_item(
+                &Local,
+                &Local,
+                &links,
+                &target,
+                true,
+                &mut Progress::silent()
+            )
+            .is_err()
+        );
+        assert!(!target.join("links").exists());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

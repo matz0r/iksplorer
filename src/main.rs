@@ -5,6 +5,7 @@ mod icons;
 mod install;
 mod mime;
 mod network;
+mod rename;
 mod search;
 mod selection;
 mod style;
@@ -18,6 +19,7 @@ use chrono::{DateTime, Local};
 use eframe::egui;
 use egui_extras::{Column, TableBuilder};
 use filesystem::{Device, Entry};
+use rename::{RenameDialog, RenameTarget};
 use selection::Selection;
 use std::{
     collections::{HashMap, HashSet},
@@ -113,134 +115,6 @@ struct Properties {
 struct NewFolder {
     name: String,
     error: Option<String>,
-}
-
-#[derive(Clone)]
-enum RenameTarget {
-    Local { path: PathBuf, directory: bool },
-    Smb(network::RenameEntry),
-}
-
-impl RenameTarget {
-    fn is_directory(&self) -> bool {
-        match self {
-            Self::Local { directory, .. } => *directory,
-            Self::Smb(entry) => entry.directory,
-        }
-    }
-}
-
-struct RenameDialog {
-    target: RenameTarget,
-    original: String,
-    name: String,
-    focus: bool,
-    error: Option<String>,
-    pending: Option<mpsc::Receiver<Result<(), String>>>,
-}
-
-impl RenameDialog {
-    fn new(target: RenameTarget) -> Self {
-        let original = match &target {
-            RenameTarget::Local { path, .. } => {
-                path.file_name().unwrap_or_default().to_string_lossy()
-            }
-            RenameTarget::Smb(entry) => String::from_utf8_lossy(&entry.name),
-        }
-        .into_owned();
-        Self {
-            target,
-            name: original.clone(),
-            original,
-            focus: true,
-            error: None,
-            pending: None,
-        }
-    }
-
-    fn submit(&mut self, ctx: &egui::Context) {
-        let (tx, rx) = mpsc::channel();
-        let ctx = ctx.clone();
-        let target = self.target.clone();
-        let name = self.name.clone();
-        thread::spawn(move || {
-            let result = match target {
-                RenameTarget::Local { path, .. } => fileops::rename(&path, &name),
-                RenameTarget::Smb(entry) => entry.rename(&name),
-            };
-            let _ = tx.send(result);
-            ctx.request_repaint();
-        });
-        self.pending = Some(rx);
-        self.error = None;
-    }
-
-    fn show(&mut self, ctx: &egui::Context) -> bool {
-        let busy = self.pending.is_some();
-        let modal = egui::Modal::new(egui::Id::unique("rename-entry")).show(ctx, |ui| {
-            ui.heading("Rename");
-            let mut field = ui
-                .add_enabled_ui(!busy, |ui| {
-                    egui::TextEdit::singleline(&mut self.name)
-                        .hint_text("New name")
-                        .desired_width(300.)
-                        .show(ui)
-                })
-                .inner;
-            if std::mem::take(&mut self.focus) {
-                field.response.request_focus();
-                let selection = if self.target.is_directory() {
-                    self.name.as_str()
-                } else {
-                    fileops::split_extension(&self.name).0
-                };
-                field
-                    .state
-                    .cursor
-                    .set_char_range(Some(egui::text::CCursorRange::two(
-                        egui::text::CCursor::new(0),
-                        egui::text::CCursor::new(selection.chars().count()),
-                    )));
-                field.state.store(ctx, field.response.id);
-            }
-            if field.response.changed() {
-                self.error = None;
-            }
-            if let Some(error) = &self.error {
-                ui.add(
-                    egui::Label::new(egui::RichText::new(error).color(ui.visuals().error_fg_color))
-                        .wrap(),
-                );
-            }
-            let pressed_enter = field.response.lost_focus()
-                && ui.input(|input| input.key_pressed(egui::Key::Enter));
-            let can_rename = !busy && !self.name.is_empty() && self.name != self.original;
-            let mut answer = Answer::None;
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .add_enabled(can_rename, egui::Button::new("Rename"))
-                    .clicked()
-                    || (can_rename && pressed_enter)
-                {
-                    answer = Answer::Confirm;
-                }
-                if ui.add_enabled(!busy, egui::Button::new("Cancel")).clicked() {
-                    answer = Answer::Cancel;
-                }
-                if busy {
-                    ui.spinner();
-                }
-            });
-            answer
-        });
-        if !busy && (modal.should_close() || modal.inner == Answer::Cancel) {
-            return false;
-        }
-        if modal.inner == Answer::Confirm {
-            self.submit(ctx);
-        }
-        true
-    }
 }
 
 /// The Add to zip dialog: what to pack, the file name and the last error.
@@ -1104,38 +978,26 @@ impl Explorer {
         let Some(mut dialog) = self.rename.take() else {
             return;
         };
-        if let Some(rx) = &dialog.pending {
-            let result = match rx.try_recv() {
-                Ok(result) => Some(result),
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    Some(Err("The rename was interrupted.".into()))
-                }
-                Err(mpsc::TryRecvError::Empty) => None,
-            };
-            if let Some(result) = result {
-                match result {
-                    Ok(()) => {
-                        match dialog.target {
-                            RenameTarget::Local { path, .. } => {
-                                self.refresh_listings();
-                                if self.selected.contains(&path) {
-                                    self.selected =
-                                        Selection::only(path.with_file_name(&dialog.name));
-                                }
-                            }
-                            RenameTarget::Smb(entry) => {
-                                self.shares.renamed_entry(&entry.url, &dialog.name, ctx)
-                            }
+        match dialog.poll() {
+            Some(Ok(())) => {
+                match dialog.target {
+                    RenameTarget::Local { path, .. } => {
+                        self.refresh_listings();
+                        if self.selected.contains(&path) {
+                            self.selected = Selection::only(path.with_file_name(&dialog.name));
                         }
-                        return;
                     }
-                    Err(error) => {
-                        dialog.pending = None;
-                        dialog.error = Some(error);
-                        dialog.focus = true;
+                    RenameTarget::Smb(entry) => {
+                        self.shares.renamed_entry(&entry.url, &dialog.name, ctx)
                     }
                 }
+                return;
             }
+            Some(Err(error)) => {
+                dialog.error = Some(error);
+                dialog.focus = true;
+            }
+            None => {}
         }
         if dialog.show(ctx) {
             self.rename = Some(dialog);
@@ -1451,7 +1313,7 @@ impl Explorer {
                 }
             }
             Some(Action::Delete(paths)) => self.delete(ctx, paths),
-            Some(Action::Rename(path, directory)) => {
+            Some(Action::Rename(path, directory)) if self.rename.is_none() => {
                 self.rename = Some(RenameDialog::new(RenameTarget::Local { path, directory }))
             }
             Some(Action::Zip(paths)) => {
@@ -1467,7 +1329,7 @@ impl Explorer {
             Some(Action::Extract(path)) => self.extract(ctx, path),
             Some(Action::NewFolder) => self.new_folder = Some(NewFolder::default()),
             Some(Action::Favorite(path, favorite)) => self.set_favorite(&path, favorite),
-            None => {}
+            Some(Action::Rename(..)) | None => {}
         }
         if let Some(path) = clicked.navigate {
             self.navigate(path, true);
@@ -1726,7 +1588,7 @@ impl eframe::App for Explorer {
             self.go_back(&ctx);
         }
         self.poll_update(&ctx);
-        if let Some(result) = self.shares.poll(&ctx) {
+        for result in self.shares.poll(&ctx) {
             match result {
                 Ok(network::ShareChange::Opened(path)) => {
                     self.refresh();
@@ -1758,27 +1620,6 @@ impl eframe::App for Explorer {
         self.poll_transfers(&ctx);
         if self.rename.is_none() {
             self.clipboard_keys(&ctx);
-            if !self.shares.browsing_host()
-                && !ctx.egui_wants_keyboard_input()
-                && let [path] = self.selected.paths()
-                && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::F2))
-            {
-                let entries = if let Some(search) = &self.search {
-                    Some(&search.results)
-                } else {
-                    self.cache
-                        .get(&self.current)
-                        .and_then(|listing| listing.as_ref().ok())
-                };
-                if let Some(entry) =
-                    entries.and_then(|entries| entries.iter().find(|entry| &entry.path == path))
-                {
-                    self.rename = Some(RenameDialog::new(RenameTarget::Local {
-                        path: path.clone(),
-                        directory: entry.directory,
-                    }));
-                }
-            }
         }
         if !self.shares.browsing_host()
             && ctx
@@ -2012,7 +1853,10 @@ impl eframe::App for Explorer {
                 }
             }
         });
-        self.transfers.window(&ctx);
+        if let Some(show) = self.transfers.window(&ctx) {
+            self.navigate(show.directory, true);
+            self.selected = Selection::of(show.paths);
+        }
         self.rename_window(&ctx);
     }
 }
@@ -2027,7 +1871,7 @@ struct TableClick {
     action: Option<Action>,
 }
 
-/// A context menu choice.
+/// A file list command from the context menu or keyboard.
 enum Action {
     Copy(Vec<PathBuf>),
     Cut(Vec<PathBuf>),
@@ -2114,7 +1958,7 @@ fn entry_menu(
         ui.close();
     }
     ui.separator();
-    if menu_item(ui, style::RENAME, "Rename…", "F2").clicked() {
+    if rename::menu_item(ui).clicked() {
         clicked.action = Some(Action::Rename(path(), entry.directory));
         ui.close();
     }
@@ -2199,6 +2043,10 @@ fn file_table(
     }
     // In list order, for Shift+click ranges.
     let list: Vec<PathBuf> = entries.iter().map(|e| e.path.clone()).collect();
+    if let Some(index) = rename::shortcut(ui.ctx(), selected, &list) {
+        let entry = &entries[index];
+        clicked.action = Some(Action::Rename(entry.path.clone(), entry.directory));
+    }
     let (ctrl, shift) = ui.input(|i| (i.modifiers.command, i.modifiers.shift));
     background.context_menu(|ui| {
         ui.set_min_width(220.);
@@ -2449,36 +2297,6 @@ fn main() -> eframe::Result {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn rename_dialog_selects_the_stem_for_files_and_the_full_name_for_folders() {
-        for (original, directory, expected) in [
-            ("résumé.txt", false, "new name.txt"),
-            ("backup.tar.gz", false, "new name.tar.gz"),
-            (".profile", false, "new name"),
-            ("README", false, "new name"),
-            ("folder.old", true, "new name"),
-        ] {
-            let ctx = egui::Context::default();
-            let mut dialog = RenameDialog::new(RenameTarget::Local {
-                path: original.into(),
-                directory,
-            });
-            for events in [vec![], vec![egui::Event::Text("new name".into())]] {
-                let mut output = ctx.run_ui(
-                    egui::RawInput {
-                        events,
-                        ..Default::default()
-                    },
-                    |_| {
-                        assert!(dialog.show(&ctx));
-                    },
-                );
-                output.textures_delta.clear();
-            }
-            assert_eq!(dialog.name, expected);
-        }
-    }
 
     #[test]
     fn navigation_expands_ancestors_and_handles_history_branches() {

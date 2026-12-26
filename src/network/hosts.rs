@@ -708,6 +708,12 @@ impl Hosts {
                                 ui.close();
                             }
                         });
+                        if enabled
+                            && let Some(index) =
+                                crate::rename::shortcut(ui.ctx(), &browser.selected, &paths)
+                        {
+                            action = Some(RowAction::Rename(index));
+                        }
                         if enabled && !ui.ctx().egui_wants_keyboard_input() {
                             ui.input(|input| {
                                 for event in &input.events {
@@ -729,19 +735,6 @@ impl Hosts {
                                             ..
                                         } if !browser.selected.paths().is_empty() => {
                                             action = Some(RowAction::Delete)
-                                        }
-                                        egui::Event::Key {
-                                            key: egui::Key::F2,
-                                            pressed: true,
-                                            repeat: false,
-                                            modifiers: egui::Modifiers::NONE,
-                                            ..
-                                        } if let [selected] = browser.selected.paths() => {
-                                            if let Some(index) =
-                                                paths.iter().position(|path| path == selected)
-                                            {
-                                                action = Some(RowAction::Rename(index));
-                                            }
                                         }
                                         _ => {}
                                     }
@@ -811,13 +804,7 @@ impl Hosts {
                                 } else {
                                     ui.separator();
                                     if browser.selected.paths().len() <= 1
-                                        && crate::menu_item(
-                                            ui,
-                                            crate::style::RENAME,
-                                            "Rename…",
-                                            "F2",
-                                        )
-                                        .clicked()
+                                        && crate::rename::menu_item(ui).clicked()
                                     {
                                         action = Some(RowAction::Rename(index));
                                         ui.close();

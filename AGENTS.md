@@ -51,7 +51,7 @@ cargo test
 
 ## Architecture
 
-Everything is in a single binary crate. `src/main.rs` (about 2500 lines) holds the `Explorer` app state, the `eframe::App::ui` frame loop, the main windows (Properties, icon picker, New folder, Rename, Zip, Disk usage, errors), the toolbar, the sidebar, and the file table. Each other module covers one area. Most are free of UI; `network` draws its sidebar sections, dialogs, and the SMB host pane, and `transfers` draws the File transfers window:
+Everything is in a single binary crate. `src/main.rs` (about 2400 lines) holds the `Explorer` app state, the `eframe::App::ui` frame loop, the main windows (Properties, icon picker, New folder, Zip, Disk usage, errors), the toolbar, the sidebar, and the file table. Each other module covers one area. Most are free of UI; `network` draws its sidebar sections, dialogs, and the SMB host pane, `transfers` draws the File transfers window, and `rename` is the Rename dialog:
 
 - `filesystem`: directory listing (`Entry`), parsing devices from `/proc/self/mountinfo` text (EFI system mounts are hidden), XDG dirs, size labels.
 - `tree`: drawing sidebar rows and folder icons (`FolderIcon`), also used in the file list.
@@ -60,10 +60,12 @@ Everything is in a single binary crate. `src/main.rs` (about 2500 lines) holds t
 - `fileops`: copy/move/extract, run on worker threads and reporting to a `transfers::Progress`. Trash goes through `gio trash`. `rename` never replaces an existing name: it uses `renameat2(RENAME_NOREPLACE)` and falls back to hard link plus unlink, then check plus rename, on filesystems without that flag (NFS, FUSE).
 - `transfers`: the File transfers window. `Transfers::start` runs a job with a `Progress` (bytes, items, current name, cancel flag) and `poll` reports finished jobs. Local copies and moves, SMB copies, and downloads for opening SMB files (`Kind::Open`) all go through it.
 - `selection`: the file list selection (click, Ctrl+click, Shift+click).
-- `network`: SMB. `network.rs` holds saved shares mounted with CIFS: mounting with `pkexec mount.cifs`, or as the user when `/etc/fstab` authorizes the share; passwords in the desktop keyring via `secret-tool`; mount at startup; and the mount-status watcher. Submodules:
+- `rename`: the Rename dialog (F2) for local and SMB items, renaming in the background.
+- `network`: SMB. `network.rs` is the UI side: the `Shares` state, sidebar sections, dialogs, the host pane, and the background tasks they start. Submodules:
+  - `mount`: saved shares mounted with CIFS: validation and config lines, mounting with `pkexec mount.cifs` or as the user when `/etc/fstab` authorizes the share, guest shares, passwords in the desktop keyring via `secret-tool`, and the mount-status watcher and snapshots. Free of UI.
   - `hosts`: saved SMB hosts and the host pane in the right side. Share lists and renames run `smbclient`; session passwords stay in memory only.
   - `smb`: `libsmbclient.so.0`, loaded at runtime with `libloading` (optional at run time, not linked).
-  - `transfer`: uploads, downloads, SMB-to-SMB copies streamed between two sessions, and moving items to the share's `.iksplorer-trash` folder.
+  - `transfer`: uploads, downloads, and SMB-to-SMB copies streamed between two sessions, all through one `copy_item` over the `Source` and `Target` traits (implemented by `Local` and `smb::Session`); and moving items to the share's `.iksplorer-trash` folder.
   - `opened`: temporary copies of opened SMB files, in `XDG_RUNTIME_DIR` when they fit easily, otherwise `~/.cache/iksplorer/smb-open`. They are removed on exit, and leftovers older than a day are removed at startup.
 - `search`, `usage`: recursive name search and disk-usage scan, each a background scan type polled by the UI.
 - `config`: `~/.config/iksplorer/config`, `key = value` lines. Lines it doesn't know must be kept when rewriting. It holds folder icons, favorites, update settings, and saved SMB shares and hosts (`network-share` and `network-host`, tab-separated fields). Window, theme, and column widths are stored separately in eframe's `app.ron` persistence.
@@ -73,7 +75,7 @@ Everything is in a single binary crate. `src/main.rs` (about 2500 lines) holds t
 
 **Concurrency pattern (used everywhere):** the UI thread never blocks on I/O. Work runs on `std::thread::spawn`, results come back over `std::sync::mpsc` channels, the worker calls `ctx.request_repaint()`, and the frame loop drains receivers with `try_recv` at the start of each frame. For example, directory listings go into `Explorer.cache` keyed by path, with `pending` blocking duplicate requests. A `generation` counter is bumped on refresh or hidden-toggle so stale results get dropped. Copies, moves and SMB transfers live in `Explorer.transfers`; archive and trash jobs live in `Explorer.jobs`. Errors from spawned programs arrive on `errors_rx`. Follow this pattern for new slow operations. There is no filesystem watcher: listings refresh on F5 and after the app's own operations. Mounts are different: a thread waits for `POLLPRI` on `/proc/self/mountinfo` and the sidebar devices update when the mount table changes.
 
-In `network`, one-off operations (mount, unmount, keyring, trash) share the `Shares.pending` slot, and the network UI is disabled while it is busy. Startup mounts use their own slot so the UI stays usable. Keep anything long, such as file transfers, in `Transfers` instead.
+In `network`, one-off operations (mount, unmount, keyring, trash, startup mounts) are `Shares.tasks`. Each names the shares it works on, and only those shares (or the share editor) wait for it; the rest of the network UI stays usable. Open dialogs disable the network UI. Keep anything long, such as file transfers, in `Transfers` instead.
 
 **SMB rules:**
 - Each `smb::with_session` creates its own libsmbclient context for one thread. `SMB_LOCK` covers only creating and freeing contexts; never hold it during an operation, or transfers and browsing block each other.
