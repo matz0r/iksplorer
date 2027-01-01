@@ -13,6 +13,7 @@ pub const FORWARD: egui::ImageSource = egui::include_image!("../assets/icons/for
 pub const UP: egui::ImageSource = egui::include_image!("../assets/icons/up.svg");
 pub const REFRESH: egui::ImageSource = egui::include_image!("../assets/icons/refresh.svg");
 pub const NEW_FOLDER: egui::ImageSource = egui::include_image!("../assets/icons/new-folder.svg");
+pub const NEW_FILE: egui::ImageSource = egui::include_image!("../assets/icons/new-file.svg");
 pub const TERMINAL: egui::ImageSource = egui::include_image!("../assets/icons/terminal.svg");
 pub const HIDDEN: egui::ImageSource = egui::include_image!("../assets/icons/hidden.svg");
 pub const SEARCH: egui::ImageSource = egui::include_image!("../assets/icons/search.svg");
@@ -24,6 +25,7 @@ pub const CUT: egui::ImageSource = egui::include_image!("../assets/icons/cut.svg
 pub const PASTE: egui::ImageSource = egui::include_image!("../assets/icons/paste.svg");
 pub const EXTRACT: egui::ImageSource = egui::include_image!("../assets/icons/extract.svg");
 pub const ZIP: egui::ImageSource = egui::include_image!("../assets/icons/zip.svg");
+pub const RENAME: egui::ImageSource = egui::include_image!("../assets/icons/rename.svg");
 pub const DELETE: egui::ImageSource = egui::include_image!("../assets/icons/delete.svg");
 pub const FAVORITE: egui::ImageSource = egui::include_image!("../assets/icons/favorite.svg");
 pub const UNFAVORITE: egui::ImageSource = egui::include_image!("../assets/icons/unfavorite.svg");
@@ -273,6 +275,18 @@ pub fn search_field(ui: &mut Ui, text: &mut String, width: f32) -> egui::Respons
     response
 }
 
+fn icon_color(ui: &Ui, icon: &egui::ImageSource, default: Color32) -> Color32 {
+    if icon.uri() == NEW_FOLDER.uri() || icon.uri() == NEW_FILE.uri() {
+        if ui.visuals().dark_mode {
+            Color32::from_rgb(157, 214, 176)
+        } else {
+            Color32::from_rgb(48, 119, 77)
+        }
+    } else {
+        default
+    }
+}
+
 pub fn icon_button(
     ui: &mut Ui,
     icon: egui::ImageSource,
@@ -280,7 +294,7 @@ pub fn icon_button(
     tooltip: &str,
 ) -> egui::Response {
     let response = ui.add_enabled(enabled, egui::Button::new("").min_size(ICON_BUTTON));
-    let color = ui.style().interact(&response).fg_stroke.color;
+    let color = icon_color(ui, &icon, ui.style().interact(&response).fg_stroke.color);
     let color = if enabled {
         color
     } else {
@@ -316,8 +330,9 @@ pub fn icon_and_text(
     icon: egui::ImageSource<'static>,
     text: &str,
 ) -> egui::Button<'static> {
+    let color = icon_color(ui, &icon, ui.visuals().text_color());
     let image = egui::Image::new(icon)
-        .tint(ui.visuals().text_color())
+        .tint(color)
         .fit_to_exact_size(Vec2::splat(16.));
     egui::Button::image_and_text(image, text.to_owned())
 }

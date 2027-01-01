@@ -1157,6 +1157,7 @@ dependencies = [
  "egui_extras",
  "flate2",
  "image",
+ "rustix 1.1.6",
  "semver",
  "tar",
  "ureq",

@@ -228,18 +228,50 @@ fn parse_devices(contents: &str) -> Vec<Device> {
     result
 }
 
-/// Creates the folder `name` in `parent` and returns its path. `name` must be
-/// a single path component; an existing file or folder is not replaced.
-pub fn create_directory(parent: &Path, name: &str) -> Result<PathBuf, String> {
+#[derive(Clone, Copy)]
+pub enum NewItem {
+    Folder,
+    File,
+}
+
+fn valid_name(name: &str) -> Result<&str, String> {
     let name = name.trim();
     if name.is_empty() {
         return Err("Enter a name.".into());
     }
     if name == "." || name == ".." || name.contains('/') || name.contains('\0') {
-        return Err(format!("\"{name}\" is not a valid folder name."));
+        return Err(format!("\"{name}\" is not a valid name."));
     }
+    Ok(name)
+}
+
+/// Rename within the same directory, atomically refusing occupied destinations.
+pub fn rename_item(source: &Path, name: &str) -> Result<PathBuf, String> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    if source.file_name().is_some_and(|old| old == name) {
+        return Ok(source.to_path_buf());
+    }
+    let name = valid_name(name)?;
+    let target = source.with_file_name(name);
+    if target == source {
+        return Ok(target);
+    }
+    match renameat_with(CWD, source, CWD, &target, RenameFlags::NOREPLACE) {
+        Ok(()) => Ok(target),
+        Err(rustix::io::Errno::EXIST) => Err(format!("\"{name}\" already exists.")),
+        Err(e) => Err(format!("Could not rename {}: {e}", source.display())),
+    }
+}
+
+/// Creates a single entry without replacing an existing file or folder.
+pub fn create_item(parent: &Path, name: &str, kind: NewItem) -> Result<PathBuf, String> {
+    let name = valid_name(name)?;
     let path = parent.join(name);
-    match fs::create_dir(&path) {
+    let result = match kind {
+        NewItem::Folder => fs::create_dir(&path),
+        NewItem::File => fs::File::create_new(&path).map(drop),
+    };
+    match result {
         Ok(()) => Ok(path),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
             Err(format!("\"{name}\" already exists."))
@@ -345,19 +377,58 @@ mod tests {
         assert_eq!(result[1].path, PathBuf::from("/media/My Disk"));
     }
     #[test]
-    fn create_directory_validates_names() {
+    fn create_item_validates_names() {
         let root = env::temp_dir().join(format!("iksplorer-mkdir-{}", std::process::id()));
         fs::create_dir_all(&root).unwrap();
-        assert_eq!(create_directory(&root, " New "), Ok(root.join("New")));
+        assert_eq!(
+            create_item(&root, " New ", NewItem::Folder),
+            Ok(root.join("New"))
+        );
         assert!(root.join("New").is_dir());
         assert!(
-            create_directory(&root, "New")
+            create_item(&root, "New", NewItem::Folder)
                 .unwrap_err()
                 .contains("already exists")
         );
         for bad in ["", "  ", ".", "..", "a/b"] {
-            assert!(create_directory(&root, bad).is_err(), "{bad:?}");
+            for kind in [NewItem::Folder, NewItem::File] {
+                assert!(create_item(&root, bad, kind).is_err(), "{bad:?}");
+            }
         }
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn new_file_is_empty_and_never_overwrites() {
+        let root = env::temp_dir().join(format!("iksplorer-new-file-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let path = create_item(&root, "notes.txt", NewItem::File).unwrap();
+        assert_eq!(path, root.join("notes.txt"));
+        assert!(fs::read(&path).unwrap().is_empty());
+        fs::write(&path, "keep").unwrap();
+        assert!(create_item(&root, "notes.txt", NewItem::File).is_err());
+        assert_eq!(fs::read_to_string(path).unwrap(), "keep");
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn rename_keeps_contents_and_rejects_conflicts() {
+        let root = env::temp_dir().join(format!("iksplorer-rename-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let folder = root.join("old");
+        fs::create_dir(&folder).unwrap();
+        let file = folder.join("a");
+        fs::write(&file, "keep").unwrap();
+        fs::write(folder.join("b"), "other").unwrap();
+        for bad in ["", ".", "..", "../escape", "b"] {
+            assert!(rename_item(&file, bad).is_err());
+        }
+        assert_eq!(fs::read_to_string(folder.join("b")).unwrap(), "other");
+        assert_eq!(rename_item(&file, "a"), Ok(file.clone()));
+        assert_eq!(rename_item(&file, "c"), Ok(folder.join("c")));
+        assert!(!file.exists());
+        let renamed = rename_item(&folder, "new").unwrap();
+        assert_eq!(renamed, root.join("new"));
+        assert!(!folder.exists());
+        assert_eq!(fs::read_to_string(renamed.join("c")).unwrap(), "keep");
         fs::remove_dir_all(root).unwrap();
     }
     #[test]

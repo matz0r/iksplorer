@@ -15,7 +15,7 @@ mod usage;
 use chrono::{DateTime, Local};
 use eframe::egui;
 use egui_extras::{Column, TableBuilder};
-use filesystem::{Device, Entry};
+use filesystem::{Device, Entry, NewItem};
 use selection::Selection;
 use std::{
     collections::{HashMap, HashSet},
@@ -106,11 +106,37 @@ struct Properties {
     error: Option<String>,
 }
 
-/// The New folder dialog: the name typed so far and the last error.
-#[derive(Default)]
-struct NewFolder {
+enum ItemOperation {
+    Create(NewItem),
+    Rename(PathBuf),
+}
+
+struct ItemDialog {
+    operation: ItemOperation,
     name: String,
     error: Option<String>,
+}
+
+impl ItemDialog {
+    fn rename(path: PathBuf) -> Self {
+        Self {
+            name: path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+            operation: ItemOperation::Rename(path),
+            error: None,
+        }
+    }
+
+    fn new(kind: NewItem) -> Self {
+        Self {
+            operation: ItemOperation::Create(kind),
+            name: String::new(),
+            error: None,
+        }
+    }
 }
 
 /// The Add to zip dialog: what to pack, the file name and the last error.
@@ -215,7 +241,7 @@ struct Explorer {
     update: update::Settings,
     updating: bool,
     update_rx: Option<mpsc::Receiver<update::Msg>>,
-    new_folder: Option<NewFolder>,
+    item_dialog: Option<ItemDialog>,
     zip: Option<ZipDialog>,
     properties: Option<Properties>,
     picker: Option<IconPicker>,
@@ -280,7 +306,7 @@ impl Explorer {
             update,
             updating: false,
             update_rx: None,
-            new_folder: None,
+            item_dialog: None,
             zip: None,
             properties: None,
             picker: None,
@@ -867,7 +893,10 @@ impl Explorer {
         }
         ui.separator();
         if style::icon_button(ui, style::NEW_FOLDER, true, "New folder (Ctrl+Shift+N)").clicked() {
-            self.new_folder = Some(NewFolder::default());
+            self.item_dialog = Some(ItemDialog::new(NewItem::Folder));
+        }
+        if style::icon_button(ui, style::NEW_FILE, true, "New file (Ctrl+N)").clicked() {
+            self.item_dialog = Some(ItemDialog::new(NewItem::File));
         }
         if style::icon_button(ui, style::TERMINAL, true, "Open a terminal here").clicked() {
             self.open_terminal();
@@ -897,31 +926,74 @@ impl Explorer {
         }
     }
 
-    /// Asks for a name and creates the folder in the current directory.
-    fn new_folder_window(&mut self, ctx: &egui::Context) {
-        let Some(dialog) = &mut self.new_folder else {
+    fn item_dialog_window(&mut self, ctx: &egui::Context) {
+        let Some(dialog) = &mut self.item_dialog else {
             return;
         };
-        let info = format!("In {}", self.current.display());
+        let (title, hint, button, parent) = match &dialog.operation {
+            ItemOperation::Create(NewItem::Folder) => (
+                "New folder",
+                "Folder name",
+                "Create",
+                self.current.as_path(),
+            ),
+            ItemOperation::Create(NewItem::File) => {
+                ("New file", "File name", "Create", self.current.as_path())
+            }
+            ItemOperation::Rename(path) => (
+                "Rename",
+                "New name",
+                "Rename",
+                path.parent().unwrap_or(&self.current),
+            ),
+        };
+        let info = format!("In {}", parent.display());
         match name_dialog(
             ctx,
-            "New folder",
+            title,
             &info,
-            "Folder name",
-            "Create",
+            hint,
+            button,
             &mut dialog.name,
             &mut dialog.error,
         ) {
             Answer::None => {}
-            Answer::Cancel => self.new_folder = None,
-            Answer::Confirm => match filesystem::create_directory(&self.current, &dialog.name) {
-                Ok(path) => {
-                    self.new_folder = None;
-                    self.refresh();
-                    self.selected = Selection::only(path);
+            Answer::Cancel => self.item_dialog = None,
+            Answer::Confirm => {
+                let result = match &dialog.operation {
+                    ItemOperation::Create(kind) => {
+                        filesystem::create_item(parent, &dialog.name, *kind)
+                    }
+                    ItemOperation::Rename(path) => filesystem::rename_item(path, &dialog.name),
+                };
+                match result {
+                    Ok(path) => {
+                        if let ItemOperation::Rename(old) = &dialog.operation
+                            && *old != path
+                        {
+                            for previous in &mut self.history {
+                                if let Some(updated) = config::renamed_path(previous, old, &path) {
+                                    *previous = updated;
+                                }
+                            }
+                            if let Err(e) = config::renamed(
+                                &mut self.favorites,
+                                &mut self.folder_icons,
+                                old,
+                                &path,
+                            ) {
+                                self.message = Some(format!(
+                                    "Renamed, but could not save folder settings: {e}"
+                                ));
+                            }
+                        }
+                        self.item_dialog = None;
+                        self.refresh();
+                        self.selected = Selection::only(path);
+                    }
+                    Err(e) => dialog.error = Some(e),
                 }
-                Err(e) => dialog.error = Some(e),
-            },
+            }
         }
     }
 
@@ -1226,7 +1298,8 @@ impl Explorer {
                 self.properties = Some(Properties { path, error: None })
             }
             Some(Action::Extract(path)) => self.extract(ctx, path),
-            Some(Action::NewFolder) => self.new_folder = Some(NewFolder::default()),
+            Some(Action::Rename(path)) => self.item_dialog = Some(ItemDialog::rename(path)),
+            Some(Action::Create(kind)) => self.item_dialog = Some(ItemDialog::new(kind)),
             Some(Action::Favorite(path, favorite)) => self.set_favorite(&path, favorite),
             None => {}
         }
@@ -1333,9 +1406,9 @@ impl Explorer {
         }
     }
 
-    /// Ctrl+X, Ctrl+C, Ctrl+V and Delete in the file list (not while typing
+    /// Ctrl+X, Ctrl+C, Ctrl+V, F2 and Delete in the file list (not while typing
     /// in a field).
-    fn clipboard_keys(&mut self, ctx: &egui::Context) {
+    fn file_list_keys(&mut self, ctx: &egui::Context) {
         if ctx.egui_wants_keyboard_input() {
             return;
         }
@@ -1346,6 +1419,17 @@ impl Explorer {
                     let paths = self.selected.paths().to_vec();
                     if !paths.is_empty() {
                         self.copy(ctx, paths, event == egui::Event::Cut);
+                    }
+                }
+                egui::Event::Key {
+                    key: egui::Key::F2,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                    ..
+                } => {
+                    if let [path] = self.selected.paths() {
+                        self.item_dialog = Some(ItemDialog::rename(path.clone()));
                     }
                 }
                 egui::Event::Key {
@@ -1441,16 +1525,23 @@ impl eframe::App for Explorer {
         self.request(&self.current.clone(), &ctx);
         self.poll_update(&ctx);
         self.error_window(&ctx);
-        self.new_folder_window(&ctx);
+        self.item_dialog_window(&ctx);
         self.zip_window(&ctx);
         self.usage_window(&ctx);
         self.properties_window(&ctx);
         self.picker_window(&ctx);
         icons::load(&ctx);
         self.poll_jobs();
-        self.clipboard_keys(&ctx);
-        if ctx.input(|i| i.modifiers.command && i.modifiers.shift && i.key_pressed(egui::Key::N)) {
-            self.new_folder = Some(NewFolder::default());
+        self.file_list_keys(&ctx);
+        if ctx.input_mut(|i| {
+            i.consume_key(
+                egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                egui::Key::N,
+            )
+        }) {
+            self.item_dialog = Some(ItemDialog::new(NewItem::Folder));
+        } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::N)) {
+            self.item_dialog = Some(ItemDialog::new(NewItem::File));
         }
         if ctx.input(|i| i.key_pressed(egui::Key::F5)) {
             self.refresh();
@@ -1651,7 +1742,8 @@ enum Action {
     Zip(Vec<PathBuf>),
     Properties(PathBuf),
     Extract(PathBuf),
-    NewFolder,
+    Create(NewItem),
+    Rename(PathBuf),
     /// Add the folder to the favorites (true) or remove it (false).
     Favorite(PathBuf, bool),
 }
@@ -1699,6 +1791,10 @@ fn entry_menu(
         ui.close();
     }
     paste_button(ui, can_paste, clicked);
+    if menu_item(ui, style::RENAME, "Rename", "F2").clicked() {
+        clicked.action = Some(Action::Rename(path()));
+        ui.close();
+    }
     // Home and Downloads are always favorites.
     if entry.directory && !favorites.is_fixed(&entry.path) {
         ui.separator();
@@ -1797,7 +1893,7 @@ fn file_table(
 ) -> TableClick {
     let mut clicked = TableClick::default();
     // Behind the rows: a click on empty space clears the selection, a right
-    // click there offers Paste and New folder.
+    // click there offers Paste, New folder and New file.
     let background = ui.interact(
         ui.available_rect_before_wrap(),
         ui.scope_id().with("background"),
@@ -1813,7 +1909,11 @@ fn file_table(
         ui.set_min_width(220.);
         paste_button(ui, can_paste, &mut clicked);
         if menu_item(ui, style::NEW_FOLDER, "New folder", "Ctrl+Shift+N").clicked() {
-            clicked.action = Some(Action::NewFolder);
+            clicked.action = Some(Action::Create(NewItem::Folder));
+            ui.close();
+        }
+        if menu_item(ui, style::NEW_FILE, "New file", "Ctrl+N").clicked() {
+            clicked.action = Some(Action::Create(NewItem::File));
             ui.close();
         }
     });

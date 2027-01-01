@@ -101,6 +101,51 @@ pub struct FolderIcons {
     downloads: PathBuf,
 }
 
+pub fn renamed_path(path: &Path, old: &Path, new: &Path) -> Option<PathBuf> {
+    let rest = path.strip_prefix(old).ok()?;
+    Some(if rest.as_os_str().is_empty() {
+        new.to_owned()
+    } else {
+        new.join(rest)
+    })
+}
+
+/// Keep added favorites and icon choices under a renamed directory.
+pub fn renamed(
+    favorites: &mut Favorites,
+    icons: &mut FolderIcons,
+    old: &Path,
+    new: &Path,
+) -> Result<(), String> {
+    let mut changed = false;
+    for path in &mut favorites.added {
+        if let Some(updated) = renamed_path(path, old, new) {
+            *path = updated;
+            changed = true;
+        }
+    }
+    let moved: Vec<_> = icons
+        .chosen
+        .keys()
+        .filter_map(|p| renamed_path(p, old, new).map(|updated| (p.clone(), updated)))
+        .collect();
+    if !changed && moved.is_empty() {
+        return Ok(());
+    }
+    for (path, updated) in moved {
+        if let Some(icon) = icons.chosen.remove(&path) {
+            icons.chosen.insert(updated, icon);
+        }
+    }
+    let mut settings = favorite_lines(&favorites.added);
+    settings.extend(lines(&icons.chosen));
+    let file = favorites
+        .file
+        .as_ref()
+        .ok_or("No config folder: HOME is not set.")?;
+    write_to(file, &[FAVORITE, FOLDER_ICON], settings)
+}
+
 /// The config file, from $XDG_CONFIG_HOME or ~/.config.
 pub fn file() -> Option<PathBuf> {
     std::env::var_os("XDG_CONFIG_HOME")
@@ -273,6 +318,39 @@ mod tests {
             replace(text, &[FAVORITE], favorite_lines(&added)),
             "folder-icon = music /home/me/Music\nfavorite = /home/me/Zeta\nfavorite = /home/me/My Projects\n"
         );
+    }
+
+    #[test]
+    fn renamed_folder_keeps_nested_settings() {
+        let file =
+            std::env::temp_dir().join(format!("iksplorer-rename-config-{}", std::process::id()));
+        let mut favorites = Favorites {
+            file: Some(file.clone()),
+            fixed: ["/home/me".into(), "/home/me/Downloads".into()],
+            added: vec!["/old/sub".into(), "/older".into()],
+        };
+        let mut icons = FolderIcons {
+            file: Some(file.clone()),
+            chosen: parse("folder-icon = music /old\n"),
+            downloads: "/home/me/Downloads".into(),
+        };
+        renamed(
+            &mut favorites,
+            &mut icons,
+            Path::new("/old"),
+            Path::new("/new"),
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(
+            parse_favorites(&text),
+            [PathBuf::from("/new/sub"), "/older".into()]
+        );
+        assert_eq!(
+            parse(&text)[Path::new("/new")],
+            FolderIcon::Emblem(Emblem::Music)
+        );
+        std::fs::remove_file(file).unwrap();
     }
 
     #[test]

@@ -13,6 +13,7 @@ egui_extras = { version = "0.37", features = ["serde", "svg", "file", "image"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 chrono = "0.4"
 semver = "1"
+rustix = { version = "1", features = ["fs"] }
 # Update check and download from GitHub releases (installed copy only).
 # rustls with bundled roots: no OpenSSL needed at runtime.
 ureq = { version = "3", default-features = false, features = ["rustls"] }
