@@ -12,6 +12,7 @@ pub const BACK: egui::ImageSource = egui::include_image!("../assets/icons/back.s
 pub const FORWARD: egui::ImageSource = egui::include_image!("../assets/icons/forward.svg");
 pub const UP: egui::ImageSource = egui::include_image!("../assets/icons/up.svg");
 pub const REFRESH: egui::ImageSource = egui::include_image!("../assets/icons/refresh.svg");
+pub const ADD_SHARE: egui::ImageSource = egui::include_image!("../assets/icons/add-share.svg");
 pub const NEW_FOLDER: egui::ImageSource = egui::include_image!("../assets/icons/new-folder.svg");
 pub const NEW_FILE: egui::ImageSource = egui::include_image!("../assets/icons/new-file.svg");
 pub const TERMINAL: egui::ImageSource = egui::include_image!("../assets/icons/terminal.svg");

@@ -1,6 +1,6 @@
 [package]
 name = "iksplorer"
-version = "0.1.6"
+version = "0.1.8"
 edition = "2024"
 description = "A two-pane Linux file explorer"
 
@@ -13,13 +13,16 @@ egui_extras = { version = "0.37", features = ["serde", "svg", "file", "image"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 chrono = "0.4"
 semver = "1"
-rustix = { version = "1", features = ["fs"] }
 # Update check and download from GitHub releases (installed copy only).
 # rustls with bundled roots: no OpenSSL needed at runtime.
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 # Unpacks the .tar.gz release for the update
 flate2 = { version = "1.1.10", default-features = false, features = ["rust_backend"] }
 tar = { version = "0.4.46", default-features = false }
+# libc: system calls (SMB, rename, file copies); libloading: the optional
+# system Samba library for direct SMB browsing.
+libc = "0.2"
+libloading = "0.8"
 
 [profile.release]
 lto = true

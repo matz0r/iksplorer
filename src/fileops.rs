@@ -1,19 +1,124 @@
 //! Copying files and folders, and extracting archives. Both can take a
 //! while, so they are meant to run on a background thread.
 
+use crate::transfers::Progress;
 use std::{
+    ffi::CString,
     fs, io,
-    os::unix::ffi::OsStrExt,
+    os::fd::AsRawFd,
+    os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
     process::Command,
 };
 
+pub fn rename(source: &Path, name: &str) -> Result<(), String> {
+    if name.is_empty() || matches!(name, "." | "..") || name.contains(['/', '\0']) {
+        return Err("Enter a valid file or folder name.".into());
+    }
+    let target = source.with_file_name(name);
+    let result = match rename_no_replace(source, &target) {
+        // A case-insensitive filesystem, such as an SMB share, finds the item
+        // itself under a name that differs only in case.
+        Err(error)
+            if error.kind() == io::ErrorKind::AlreadyExists
+                && case_only_change(source, &target) =>
+        {
+            fs::rename(source, &target)
+        }
+        result => result,
+    };
+    result.map_err(|error| {
+        if error.kind() == io::ErrorKind::AlreadyExists {
+            format!("“{name}” already exists.")
+        } else {
+            format!("Could not rename the item: {error}")
+        }
+    })
+}
+
+/// Renames within one folder without replacing anything at `target`,
+/// including a dangling symbolic link.
+fn rename_no_replace(source: &Path, target: &Path) -> io::Result<()> {
+    let c_source = CString::new(source.as_os_str().as_bytes())?;
+    let c_target = CString::new(target.as_os_str().as_bytes())?;
+    let status = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            c_source.as_ptr(),
+            libc::AT_FDCWD,
+            c_target.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if status == 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    // NFS, most FUSE filesystems (such as sshfs) and some kernels or
+    // sandboxes do not support the flag. Anything else is a real failure.
+    match error.raw_os_error() {
+        Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP) => rename_checked(source, target),
+        _ => Err(error),
+    }
+}
+
+/// The fallback when the filesystem cannot refuse an existing name itself.
+fn rename_checked(source: &Path, target: &Path) -> io::Result<()> {
+    if !fs::symlink_metadata(source)?.is_dir() {
+        // A hard link fails atomically if the name is taken. It links a
+        // symbolic link itself, not what it points to.
+        match fs::hard_link(source, target) {
+            Ok(()) => {
+                return fs::remove_file(source).inspect_err(|_| {
+                    let _ = fs::remove_file(target);
+                });
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Err(error),
+            // The filesystem has no hard links: check, then rename.
+            Err(_) => {}
+        }
+    }
+    // Not atomic: an item created at `target` in between could be replaced
+    // (for a folder, only an empty one). This is the best these filesystems allow.
+    match fs::symlink_metadata(target) {
+        Ok(_) => Err(io::ErrorKind::AlreadyExists.into()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => fs::rename(source, target),
+        Err(error) => Err(error),
+    }
+}
+
+/// Whether `target` differs from `source` only in letter case and names the
+/// same item, as it does on a case-insensitive filesystem.
+fn case_only_change(source: &Path, target: &Path) -> bool {
+    let (Some(old), Some(new)) = (
+        source.file_name().and_then(|name| name.to_str()),
+        target.file_name().and_then(|name| name.to_str()),
+    ) else {
+        return false;
+    };
+    old != new
+        && old.to_lowercase() == new.to_lowercase()
+        && fs::symlink_metadata(source)
+            .ok()
+            .zip(fs::symlink_metadata(target).ok())
+            .is_some_and(|(a, b)| a.dev() == b.dev() && a.ino() == b.ino())
+}
+
 /// Copies `sources` (files, folders with everything in them, symbolic links
 /// as links) into `dir`. A name that is taken there gets a number, as
 /// "name (2).txt". Returns the new paths.
-pub fn copy_into(sources: &[PathBuf], dir: &Path) -> Result<Vec<PathBuf>, String> {
+pub fn copy_into(
+    sources: &[PathBuf],
+    dir: &Path,
+    progress: &mut Progress,
+) -> Result<Vec<PathBuf>, String> {
+    let total = total_size(sources, progress).map_err(|error| error.to_string())?;
+    progress.begin("Copying", total);
     let mut copied = Vec::new();
     for source in sources {
+        progress
+            .check_cancelled()
+            .map_err(|error| error.to_string())?;
         let name = source
             .file_name()
             .ok_or_else(|| format!("Can't copy {}", source.display()))?;
@@ -24,9 +129,10 @@ pub fn copy_into(sources: &[PathBuf], dir: &Path) -> Result<Vec<PathBuf>, String
             ));
         }
         let target = free_name(dir, &name.to_string_lossy());
-        copy(source, &target)
+        copy(source, &target, progress)
             .map_err(|e| format!("Copying \"{}\" failed: {e}", name.to_string_lossy()))?;
         copied.push(target);
+        progress.item_done();
     }
     Ok(copied)
 }
@@ -34,15 +140,26 @@ pub fn copy_into(sources: &[PathBuf], dir: &Path) -> Result<Vec<PathBuf>, String
 /// Moves `sources` into `dir`, numbering taken names like [`copy_into`].
 /// Across file systems it copies, then removes the original. Returns the new
 /// paths; something already in `dir` stays where it is.
-pub fn move_into(sources: &[PathBuf], dir: &Path) -> Result<Vec<PathBuf>, String> {
+pub fn move_into(
+    sources: &[PathBuf],
+    dir: &Path,
+    progress: &mut Progress,
+) -> Result<Vec<PathBuf>, String> {
+    // Renames on the same filesystem move entries without copying bytes.
+    progress.begin("Moving", None);
     let mut moved = Vec::new();
     for source in sources {
+        progress
+            .check_cancelled()
+            .map_err(|error| error.to_string())?;
         let name = source
             .file_name()
             .ok_or_else(|| format!("Can't move {}", source.display()))?;
+        progress.current(name);
         let failed = |e: io::Error| format!("Moving \"{}\" failed: {e}", name.to_string_lossy());
         if source.parent() == Some(dir) {
             moved.push(source.clone());
+            progress.item_done();
             continue;
         }
         if dir.starts_with(source) {
@@ -52,11 +169,14 @@ pub fn move_into(sources: &[PathBuf], dir: &Path) -> Result<Vec<PathBuf>, String
             ));
         }
         let target = free_name(dir, &name.to_string_lossy());
+        progress.check_cancelled().map_err(failed)?;
         match fs::rename(source, &target) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {
-                copy(source, &target).map_err(failed)?;
-                let removed = if fs::symlink_metadata(source).is_ok_and(|m| m.is_dir()) {
+                copy(source, &target, progress).map_err(failed)?;
+                let directory = fs::symlink_metadata(source).map_err(failed)?.is_dir();
+                progress.check_cancelled().map_err(failed)?;
+                let removed = if directory {
                     fs::remove_dir_all(source)
                 } else {
                     fs::remove_file(source)
@@ -66,6 +186,7 @@ pub fn move_into(sources: &[PathBuf], dir: &Path) -> Result<Vec<PathBuf>, String
             Err(e) => return Err(failed(e)),
         }
         moved.push(target);
+        progress.item_done();
     }
     Ok(moved)
 }
@@ -76,19 +197,116 @@ pub fn trash(paths: &[PathBuf]) -> Result<(), String> {
         .map_err(|e| format!("Moving to the trash failed: {e}"))
 }
 
-fn copy(source: &Path, target: &Path) -> io::Result<()> {
+pub fn transfer_source(paths: &[PathBuf]) -> String {
+    let first = paths.first().and_then(|path| path.parent());
+    match first {
+        Some(parent) if paths.iter().all(|path| path.parent() == Some(parent)) => {
+            parent.display().to_string()
+        }
+        _ => "Multiple folders".into(),
+    }
+}
+
+pub fn total_size(paths: &[PathBuf], progress: &mut Progress) -> io::Result<Option<u64>> {
+    let total = paths.iter().try_fold(0_u64, |total, path| {
+        total.checked_add(tree_size(path, progress)?)
+    });
+    progress.check_cancelled()?;
+    Ok(total)
+}
+
+fn tree_size(path: &Path, progress: &mut Progress) -> Option<u64> {
+    progress.check_cancelled().ok()?;
+    let metadata = fs::symlink_metadata(path).ok()?;
+    if metadata.is_dir() {
+        fs::read_dir(path).ok()?.try_fold(0_u64, |total, entry| {
+            total.checked_add(tree_size(&entry.ok()?.path(), progress)?)
+        })
+    } else {
+        Some(if metadata.is_file() {
+            metadata.len()
+        } else {
+            0
+        })
+    }
+}
+
+fn copy(source: &Path, target: &Path, progress: &mut Progress) -> io::Result<()> {
+    progress.check_cancelled()?;
     let meta = fs::symlink_metadata(source)?;
+    progress.current(source.file_name().unwrap_or(source.as_os_str()));
     if meta.is_symlink() {
         std::os::unix::fs::symlink(fs::read_link(source)?, target)
     } else if meta.is_dir() {
         fs::create_dir(target)?;
-        for entry in fs::read_dir(source)? {
-            let entry = entry?;
-            copy(&entry.path(), &target.join(entry.file_name()))?;
+        let result = (|| {
+            for entry in fs::read_dir(source)? {
+                let entry = entry?;
+                copy(&entry.path(), &target.join(entry.file_name()), progress)?;
+            }
+            fs::set_permissions(target, meta.permissions())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_dir(target);
         }
-        fs::set_permissions(target, meta.permissions())
+        result
+    } else if meta.is_file() {
+        let mut input = fs::File::open(source)?;
+        let mut output = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(target)?;
+        let result = copy_data(&mut input, &mut output, progress)
+            .and_then(|()| output.set_permissions(meta.permissions()));
+        if result.is_err() {
+            drop(output);
+            let _ = fs::remove_file(target);
+        }
+        result
     } else {
-        fs::copy(source, target).map(|_| ())
+        fs::copy(source, target).map(|amount| progress.bytes_written(amount))
+    }
+}
+
+fn copy_data(
+    input: &mut fs::File,
+    output: &mut fs::File,
+    progress: &mut Progress,
+) -> io::Result<()> {
+    if input.metadata()?.dev() != output.metadata()?.dev() {
+        return progress.copy(input, output).map(|_| ());
+    }
+    const CHUNK: usize = 8 * 1024 * 1024;
+    loop {
+        progress.check_cancelled()?;
+        // Null offset pointers advance the offsets of the two owned files,
+        // so the streaming fallback can continue at exactly the same point.
+        let count = unsafe {
+            libc::copy_file_range(
+                input.as_raw_fd(),
+                std::ptr::null_mut(),
+                output.as_raw_fd(),
+                std::ptr::null_mut(),
+                CHUNK,
+                0,
+            )
+        };
+        if count > 0 {
+            progress.bytes_written(count as u64);
+            continue;
+        }
+        if count == 0 {
+            // Some virtual files report a zero size but still provide data.
+            return progress.copy(input, output).map(|_| ());
+        }
+        let error = io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::EINTR) => continue,
+            Some(libc::ENOSYS | libc::EXDEV | libc::EOPNOTSUPP | libc::EINVAL | libc::EPERM) => {
+                return progress.copy(input, output).map(|_| ());
+            }
+            _ => return Err(error),
+        }
     }
 }
 
@@ -108,7 +326,7 @@ pub fn free_name(dir: &Path, name: &str) -> PathBuf {
 
 /// "a.tar.gz" → ("a", ".tar.gz"); "a.txt" → ("a", ".txt"); ".bashrc" and
 /// "folder" have no extension.
-fn split_extension(name: &str) -> (&str, &str) {
+pub(crate) fn split_extension(name: &str) -> (&str, &str) {
     let lower = name.to_lowercase();
     for double in [".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst"] {
         if lower.ends_with(double) && name.len() > double.len() {
@@ -344,6 +562,74 @@ fn percent_decode(s: &str) -> Vec<u8> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn renames_without_replacing_files_or_dangling_links() {
+        let root = temp("rename");
+        let original = root.join("original.txt");
+        let existing = root.join("existing.txt");
+        fs::write(&original, b"source").unwrap();
+        fs::write(&existing, b"target").unwrap();
+        std::os::unix::fs::symlink("missing", root.join("link")).unwrap();
+        for invalid in ["existing.txt", "link", "", "..", "nested/name", "nul\0name"] {
+            assert!(rename(&original, invalid).is_err(), "{invalid:?}");
+        }
+        assert_eq!(fs::read(&existing).unwrap(), b"target");
+        rename(&original, "renamed file.txt").unwrap();
+        assert!(!original.exists());
+        assert_eq!(fs::read(root.join("renamed file.txt")).unwrap(), b"source");
+        fs::create_dir(root.join("directory")).unwrap();
+        rename(&root.join("directory"), "renamed directory").unwrap();
+        assert!(root.join("renamed directory").is_dir());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn fallback_rename_refuses_existing_names() {
+        let root = temp("rename-fallback");
+        let original = root.join("original.txt");
+        fs::write(&original, b"source").unwrap();
+        fs::write(root.join("existing.txt"), b"target").unwrap();
+        std::os::unix::fs::symlink("missing", root.join("link")).unwrap();
+        for taken in ["existing.txt", "link"] {
+            let error = rename_checked(&original, &root.join(taken)).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{taken}");
+        }
+        assert_eq!(fs::read(root.join("existing.txt")).unwrap(), b"target");
+
+        rename_checked(&original, &root.join("renamed.txt")).unwrap();
+        assert!(!original.exists());
+        assert_eq!(fs::read(root.join("renamed.txt")).unwrap(), b"source");
+
+        std::os::unix::fs::symlink("renamed.txt", root.join("pointer")).unwrap();
+        rename_checked(&root.join("pointer"), &root.join("moved pointer")).unwrap();
+        assert!(
+            fs::symlink_metadata(root.join("moved pointer"))
+                .unwrap()
+                .is_symlink()
+        );
+        assert!(!root.join("pointer").exists());
+
+        fs::create_dir(root.join("folder")).unwrap();
+        fs::create_dir(root.join("taken folder")).unwrap();
+        assert!(rename_checked(&root.join("folder"), &root.join("taken folder")).is_err());
+        rename_checked(&root.join("folder"), &root.join("new folder")).unwrap();
+        assert!(root.join("new folder").is_dir());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn case_only_renames_need_the_same_item() {
+        let root = temp("rename-case");
+        fs::write(root.join("a.txt"), b"a").unwrap();
+        fs::write(root.join("A.txt"), b"b").unwrap();
+        // Two different files on a case-sensitive filesystem.
+        assert!(!case_only_change(&root.join("a.txt"), &root.join("A.txt")));
+        fs::hard_link(root.join("a.txt"), root.join("x.txt")).unwrap();
+        // The same file, but the names differ by more than case.
+        assert!(!case_only_change(&root.join("a.txt"), &root.join("x.txt")));
+        fs::remove_dir_all(root).unwrap();
+    }
+
     fn temp(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("iksplorer-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -440,7 +726,7 @@ mod tests {
         fs::create_dir_all(dir.join("src/sub")).unwrap();
         fs::write(dir.join("src/sub/file.txt"), "hello").unwrap();
         std::os::unix::fs::symlink("sub/file.txt", dir.join("src/link")).unwrap();
-        let copied = copy_into(&[dir.join("src")], &dir).unwrap();
+        let copied = copy_into(&[dir.join("src")], &dir, &mut Progress::silent()).unwrap();
         assert_eq!(copied, [dir.join("src (2)")]);
         assert_eq!(
             fs::read_to_string(dir.join("src (2)/sub/file.txt")).unwrap(),
@@ -451,7 +737,14 @@ mod tests {
                 .unwrap()
                 .is_symlink()
         );
-        assert!(copy_into(&[dir.join("src")], &dir.join("src/sub")).is_err());
+        assert!(
+            copy_into(
+                &[dir.join("src")],
+                &dir.join("src/sub"),
+                &mut Progress::silent()
+            )
+            .is_err()
+        );
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -462,14 +755,24 @@ mod tests {
         fs::create_dir_all(dir.join("to")).unwrap();
         fs::write(dir.join("from/a.txt"), "new").unwrap();
         fs::write(dir.join("to/a.txt"), "old").unwrap();
-        let moved = move_into(&[dir.join("from/a.txt")], &dir.join("to")).unwrap();
+        let moved = move_into(
+            &[dir.join("from/a.txt")],
+            &dir.join("to"),
+            &mut Progress::silent(),
+        )
+        .unwrap();
         assert_eq!(moved, [dir.join("to/a (2).txt")]);
         assert!(!dir.join("from/a.txt").exists());
         assert_eq!(fs::read_to_string(dir.join("to/a.txt")).unwrap(), "old");
         // Into its own folder: nothing happens.
-        let same = move_into(&[dir.join("to/a.txt")], &dir.join("to")).unwrap();
+        let same = move_into(
+            &[dir.join("to/a.txt")],
+            &dir.join("to"),
+            &mut Progress::silent(),
+        )
+        .unwrap();
         assert_eq!(same, [dir.join("to/a.txt")]);
-        assert!(move_into(&[dir.join("to")], &dir.join("to")).is_err());
+        assert!(move_into(&[dir.join("to")], &dir.join("to"), &mut Progress::silent()).is_err());
         fs::remove_dir_all(&dir).unwrap();
     }
 

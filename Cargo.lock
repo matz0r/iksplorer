@@ -1150,14 +1150,15 @@ dependencies = [
 
 [[package]]
 name = "iksplorer"
-version = "0.1.6"
+version = "0.1.8"
 dependencies = [
  "chrono",
  "eframe",
  "egui_extras",
  "flate2",
  "image",
- "rustix 1.1.6",
+ "libc",
+ "libloading",
  "semver",
  "tar",
  "ureq",

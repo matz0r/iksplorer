@@ -54,11 +54,7 @@ pub fn entry(path: PathBuf, name: String) -> Entry {
     } else if is_program(&path) {
         "Program".into()
     } else {
-        crate::mime::description(&name).unwrap_or_else(|| {
-            path.extension()
-                .map(|ext| format!("{} file", ext.to_string_lossy().to_uppercase()))
-                .unwrap_or_else(|| "File".into())
-        })
+        file_kind(&name)
     };
     Entry {
         path,
@@ -71,6 +67,15 @@ pub fn entry(path: PathBuf, name: String) -> Entry {
             .and_then(|m| m.modified().ok()),
         kind,
     }
+}
+
+pub fn file_kind(name: &str) -> String {
+    crate::mime::description(name).unwrap_or_else(|| {
+        Path::new(name)
+            .extension()
+            .map(|ext| format!("{} file", ext.to_string_lossy().to_uppercase()))
+            .unwrap_or_else(|| "File".into())
+    })
 }
 
 /// An executable file that is a program: a binary (ELF) or a script with a
@@ -158,13 +163,13 @@ fn parse_downloads(contents: &str, home: &Path) -> Option<PathBuf> {
     None
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Device {
     pub name: String,
     pub path: PathBuf,
 }
 
-fn unescape_mount(value: &str) -> PathBuf {
+pub(crate) fn unescape_mount(value: &str) -> PathBuf {
     let bytes = value.as_bytes();
     let mut decoded = Vec::new();
     let mut i = 0;
@@ -188,31 +193,29 @@ fn unescape_mount(value: &str) -> PathBuf {
     std::ffi::OsString::from_vec(decoded).into()
 }
 
-pub fn devices() -> Vec<Device> {
-    parse_devices(&fs::read_to_string("/proc/self/mountinfo").unwrap_or_default())
+pub(crate) fn mounts(contents: &str) -> impl Iterator<Item = (PathBuf, &str, &str)> {
+    contents.lines().filter_map(|line| {
+        let (before, after) = line.split_once(" - ")?;
+        let path = unescape_mount(before.split_whitespace().nth(4)?);
+        let mut details = after.split_whitespace();
+        Some((path, details.next()?, details.next()?))
+    })
 }
 
-fn parse_devices(contents: &str) -> Vec<Device> {
+pub(crate) fn parse_devices(contents: &str) -> Vec<Device> {
     let mut result = vec![Device {
         name: "File System".into(),
         path: PathBuf::from("/"),
     }];
-    for line in contents.lines() {
-        let Some((before, after)) = line.split_once(" - ") else {
-            continue;
-        };
-        let fields: Vec<_> = before.split_whitespace().collect();
-        let details: Vec<_> = after.split_whitespace().collect();
-        if fields.len() < 5 || details.len() < 2 {
+    for (path, kind, source) in mounts(contents) {
+        if path == Path::new("/boot/efi") || path == Path::new("/efi") {
             continue;
         }
-        let path = unescape_mount(fields[4]);
-        let source = details[1];
         let user_mount = ["/media", "/run/media", "/mnt"]
             .iter()
             .any(|prefix| path.starts_with(prefix));
         let physical = source.starts_with("/dev/") && !source.starts_with("/dev/loop");
-        let network = matches!(details[0], "nfs" | "nfs4" | "cifs" | "fuse.sshfs");
+        let network = matches!(kind, "nfs" | "nfs4" | "cifs" | "smb3" | "fuse.sshfs");
         if (user_mount || physical || network) && !result.iter().any(|d| d.path == path) {
             let label = path
                 .file_name()
@@ -243,24 +246,6 @@ fn valid_name(name: &str) -> Result<&str, String> {
         return Err(format!("\"{name}\" is not a valid name."));
     }
     Ok(name)
-}
-
-/// Rename within the same directory, atomically refusing occupied destinations.
-pub fn rename_item(source: &Path, name: &str) -> Result<PathBuf, String> {
-    use rustix::fs::{CWD, RenameFlags, renameat_with};
-    if source.file_name().is_some_and(|old| old == name) {
-        return Ok(source.to_path_buf());
-    }
-    let name = valid_name(name)?;
-    let target = source.with_file_name(name);
-    if target == source {
-        return Ok(target);
-    }
-    match renameat_with(CWD, source, CWD, &target, RenameFlags::NOREPLACE) {
-        Ok(()) => Ok(target),
-        Err(rustix::io::Errno::EXIST) => Err(format!("\"{name}\" already exists.")),
-        Err(e) => Err(format!("Could not rename {}: {e}", source.display())),
-    }
 }
 
 /// Creates a single entry without replacing an existing file or folder.
@@ -377,6 +362,19 @@ mod tests {
         assert_eq!(result[1].path, PathBuf::from("/media/My Disk"));
     }
     #[test]
+    fn mounted_devices_hide_system_efi_mounts() {
+        let mounts = "
+1 0 8:1 / / rw - ext4 /dev/sda1 rw
+2 1 8:2 / /boot/efi rw - vfat /dev/sda2 rw
+3 1 8:3 / /efi rw - vfat /dev/sda3 rw
+4 1 8:4 / /media/EFI rw - vfat /dev/sdb1 rw";
+        let paths: Vec<_> = parse_devices(mounts)
+            .into_iter()
+            .map(|device| device.path)
+            .collect();
+        assert_eq!(paths, [Path::new("/"), Path::new("/media/EFI")]);
+    }
+    #[test]
     fn create_item_validates_names() {
         let root = env::temp_dir().join(format!("iksplorer-mkdir-{}", std::process::id()));
         fs::create_dir_all(&root).unwrap();
@@ -419,14 +417,13 @@ mod tests {
         fs::write(&file, "keep").unwrap();
         fs::write(folder.join("b"), "other").unwrap();
         for bad in ["", ".", "..", "../escape", "b"] {
-            assert!(rename_item(&file, bad).is_err());
+            assert!(crate::fileops::rename(&file, bad).is_err());
         }
         assert_eq!(fs::read_to_string(folder.join("b")).unwrap(), "other");
-        assert_eq!(rename_item(&file, "a"), Ok(file.clone()));
-        assert_eq!(rename_item(&file, "c"), Ok(folder.join("c")));
+        crate::fileops::rename(&file, "c").unwrap();
         assert!(!file.exists());
-        let renamed = rename_item(&folder, "new").unwrap();
-        assert_eq!(renamed, root.join("new"));
+        crate::fileops::rename(&folder, "new").unwrap();
+        let renamed = root.join("new");
         assert!(!folder.exists());
         assert_eq!(fs::read_to_string(renamed.join("c")).unwrap(), "keep");
         fs::remove_dir_all(root).unwrap();

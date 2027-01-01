@@ -4,10 +4,13 @@ mod filesystem;
 mod icons;
 mod install;
 mod mime;
+mod network;
+mod rename;
 mod search;
 mod selection;
 mod style;
 mod terminal;
+mod transfers;
 mod tree;
 mod update;
 mod usage;
@@ -16,6 +19,7 @@ use chrono::{DateTime, Local};
 use eframe::egui;
 use egui_extras::{Column, TableBuilder};
 use filesystem::{Device, Entry, NewItem};
+use rename::{RenameDialog, RenameTarget};
 use selection::Selection;
 use std::{
     collections::{HashMap, HashSet},
@@ -106,33 +110,16 @@ struct Properties {
     error: Option<String>,
 }
 
-enum ItemOperation {
-    Create(NewItem),
-    Rename(PathBuf),
-}
-
-struct ItemDialog {
-    operation: ItemOperation,
+struct CreateDialog {
+    kind: NewItem,
     name: String,
     error: Option<String>,
 }
 
-impl ItemDialog {
-    fn rename(path: PathBuf) -> Self {
-        Self {
-            name: path
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned(),
-            operation: ItemOperation::Rename(path),
-            error: None,
-        }
-    }
-
+impl CreateDialog {
     fn new(kind: NewItem) -> Self {
         Self {
-            operation: ItemOperation::Create(kind),
+            kind,
             name: String::new(),
             error: None,
         }
@@ -241,7 +228,8 @@ struct Explorer {
     update: update::Settings,
     updating: bool,
     update_rx: Option<mpsc::Receiver<update::Msg>>,
-    item_dialog: Option<ItemDialog>,
+    create_dialog: Option<CreateDialog>,
+    rename: Option<RenameDialog>,
     zip: Option<ZipDialog>,
     properties: Option<Properties>,
     picker: Option<IconPicker>,
@@ -249,6 +237,7 @@ struct Explorer {
     folder_icons: config::FolderIcons,
     /// Favorite folders in the left pane, saved in the config file.
     favorites: config::Favorites,
+    shares: network::Shares,
     /// The Disk usage window and its scan, while it is open.
     usage: Option<usage::Scan>,
     /// Scroll the tree to the open folder once its row is shown.
@@ -260,7 +249,8 @@ struct Explorer {
     clipboard: Vec<PathBuf>,
     /// The clipboard was cut: Paste moves instead of copying.
     cut: bool,
-    /// Running pastes and extractions: what they do, and their result (the
+    transfers: transfers::Transfers,
+    /// Running archive and trash operations: what they do, and their result (the
     /// new paths).
     jobs: Vec<(String, mpsc::Receiver<JobResult>)>,
     /// Errors from programs started in the background (opening a file,
@@ -285,7 +275,7 @@ impl Explorer {
         };
         let mut app = Self {
             downloads: filesystem::downloads(&home),
-            devices: filesystem::devices(),
+            devices: filesystem::parse_devices(""),
             current: home.clone(),
             location: home.to_string_lossy().into(),
             home: home.clone(),
@@ -306,18 +296,21 @@ impl Explorer {
             update,
             updating: false,
             update_rx: None,
-            item_dialog: None,
+            create_dialog: None,
+            rename: None,
             zip: None,
             properties: None,
             picker: None,
             folder_icons: config::FolderIcons::load(filesystem::downloads(&home)),
             favorites: config::Favorites::load(home.clone(), filesystem::downloads(&home)),
+            shares: network::Shares::load(),
             usage: None,
             reveal: true,
             search_text: String::new(),
             search: None,
             clipboard: Vec::new(),
             cut: false,
+            transfers: transfers::Transfers::default(),
             jobs: Vec::new(),
             errors_tx,
             errors_rx,
@@ -344,6 +337,8 @@ impl Explorer {
         {
             app.update_rx = Some(update::check(ctx));
         }
+        app.shares.mount_on_startup(ctx);
+        thread::spawn(network::sweep_opened_copies);
         app
     }
 
@@ -407,6 +402,9 @@ impl Explorer {
         ui.separator();
         style::theme_buttons(ui);
         ui.separator();
+        if self.shares.browsing_host() {
+            return;
+        }
         if style::toggle_button(
             ui,
             style::PIE_CHART,
@@ -874,31 +872,65 @@ impl Explorer {
 
     /// Back, Forward, Up and Refresh, then the actions on the current folder.
     fn navigation_buttons(&mut self, ui: &mut egui::Ui) {
-        if style::icon_button(ui, style::BACK, self.history_index > 0, "Back").clicked() {
-            self.go_back();
+        let browsing_host = self.shares.browsing_host();
+        if style::icon_button(
+            ui,
+            style::BACK,
+            browsing_host || self.history_index > 0,
+            "Back",
+        )
+        .clicked()
+        {
+            self.go_back(ui.ctx());
         }
-        let forward = self.history_index + 1 < self.history.len();
+        let forward = !browsing_host && self.history_index + 1 < self.history.len();
         if style::icon_button(ui, style::FORWARD, forward, "Forward").clicked() {
             self.history_index += 1;
             self.navigate(self.history[self.history_index].clone(), false);
         }
         let parent = self.current.parent().map(Path::to_path_buf);
-        if style::icon_button(ui, style::UP, parent.is_some(), "Parent folder").clicked()
+        let can_go_up = if browsing_host {
+            self.shares.host_parent()
+        } else {
+            parent.is_some()
+        };
+        if style::icon_button(ui, style::UP, can_go_up, "Parent folder").clicked()
+            && !self.shares.go_to_host_parent(ui.ctx())
             && let Some(parent) = parent
         {
             self.navigate(parent, true);
         }
-        if style::icon_button(ui, style::REFRESH, true, "Refresh (F5)").clicked() {
+        if style::icon_button(ui, style::REFRESH, true, "Refresh (F5)").clicked()
+            && !self.shares.refresh_host(ui.ctx())
+        {
             self.refresh();
         }
         ui.separator();
-        if style::icon_button(ui, style::NEW_FOLDER, true, "New folder (Ctrl+Shift+N)").clicked() {
-            self.item_dialog = Some(ItemDialog::new(NewItem::Folder));
+        if style::icon_button(
+            ui,
+            style::ADD_SHARE,
+            self.shares.can_manage_shares(),
+            "Add network share or host",
+        )
+        .clicked()
+        {
+            self.shares.add_share();
         }
-        if style::icon_button(ui, style::NEW_FILE, true, "New file (Ctrl+N)").clicked() {
-            self.item_dialog = Some(ItemDialog::new(NewItem::File));
+        if style::icon_button(
+            ui,
+            style::NEW_FOLDER,
+            !browsing_host,
+            "New folder (Ctrl+Shift+N)",
+        )
+        .clicked()
+        {
+            self.create_dialog = Some(CreateDialog::new(NewItem::Folder));
         }
-        if style::icon_button(ui, style::TERMINAL, true, "Open a terminal here").clicked() {
+        if style::icon_button(ui, style::NEW_FILE, !browsing_host, "New file (Ctrl+N)").clicked() {
+            self.create_dialog = Some(CreateDialog::new(NewItem::File));
+        }
+        if style::icon_button(ui, style::TERMINAL, !browsing_host, "Open a terminal here").clicked()
+        {
             self.open_terminal();
         }
         ui.separator();
@@ -926,74 +958,87 @@ impl Explorer {
         }
     }
 
-    fn item_dialog_window(&mut self, ctx: &egui::Context) {
-        let Some(dialog) = &mut self.item_dialog else {
+    /// Asks for a name and creates a file or folder in the current directory.
+    fn create_dialog_window(&mut self, ctx: &egui::Context) {
+        let Some(dialog) = &mut self.create_dialog else {
             return;
         };
-        let (title, hint, button, parent) = match &dialog.operation {
-            ItemOperation::Create(NewItem::Folder) => (
-                "New folder",
-                "Folder name",
-                "Create",
-                self.current.as_path(),
-            ),
-            ItemOperation::Create(NewItem::File) => {
-                ("New file", "File name", "Create", self.current.as_path())
-            }
-            ItemOperation::Rename(path) => (
-                "Rename",
-                "New name",
-                "Rename",
-                path.parent().unwrap_or(&self.current),
-            ),
+        let info = format!("In {}", self.current.display());
+        let (title, hint) = match dialog.kind {
+            NewItem::Folder => ("New folder", "Folder name"),
+            NewItem::File => ("New file", "File name"),
         };
-        let info = format!("In {}", parent.display());
         match name_dialog(
             ctx,
             title,
             &info,
             hint,
-            button,
+            "Create",
             &mut dialog.name,
             &mut dialog.error,
         ) {
             Answer::None => {}
-            Answer::Cancel => self.item_dialog = None,
+            Answer::Cancel => self.create_dialog = None,
             Answer::Confirm => {
-                let result = match &dialog.operation {
-                    ItemOperation::Create(kind) => {
-                        filesystem::create_item(parent, &dialog.name, *kind)
-                    }
-                    ItemOperation::Rename(path) => filesystem::rename_item(path, &dialog.name),
-                };
-                match result {
+                match filesystem::create_item(&self.current, &dialog.name, dialog.kind) {
                     Ok(path) => {
-                        if let ItemOperation::Rename(old) = &dialog.operation
-                            && *old != path
-                        {
-                            for previous in &mut self.history {
-                                if let Some(updated) = config::renamed_path(previous, old, &path) {
-                                    *previous = updated;
-                                }
-                            }
-                            if let Err(e) = config::renamed(
-                                &mut self.favorites,
-                                &mut self.folder_icons,
-                                old,
-                                &path,
-                            ) {
-                                self.message = Some(format!(
-                                    "Renamed, but could not save folder settings: {e}"
-                                ));
-                            }
-                        }
-                        self.item_dialog = None;
+                        self.create_dialog = None;
                         self.refresh();
                         self.selected = Selection::only(path);
                     }
                     Err(e) => dialog.error = Some(e),
                 }
             }
+        }
+    }
+
+    fn rename_window(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.rename.take() else {
+            return;
+        };
+        match dialog.poll() {
+            Some(Ok(())) => {
+                match dialog.target {
+                    RenameTarget::Local { path, directory } => {
+                        let renamed = path.with_file_name(&dialog.name);
+                        if directory {
+                            for previous in &mut self.history {
+                                if let Some(updated) =
+                                    config::renamed_path(previous, &path, &renamed)
+                                {
+                                    *previous = updated;
+                                }
+                            }
+                            if let Err(e) = config::renamed(
+                                &mut self.favorites,
+                                &mut self.folder_icons,
+                                &path,
+                                &renamed,
+                            ) {
+                                self.message = Some(format!(
+                                    "Renamed, but could not save folder settings: {e}"
+                                ));
+                            }
+                        }
+                        self.refresh_listings();
+                        if self.selected.contains(&path) {
+                            self.selected = Selection::only(renamed);
+                        }
+                    }
+                    RenameTarget::Smb(entry) => {
+                        self.shares.renamed_entry(&entry.url, &dialog.name, ctx)
+                    }
+                }
+                return;
+            }
+            Some(Err(error)) => {
+                dialog.error = Some(error);
+                dialog.focus = true;
+            }
+            None => {}
+        }
+        if dialog.show(ctx) {
+            self.rename = Some(dialog);
         }
     }
 
@@ -1049,7 +1094,14 @@ impl Explorer {
         }
     }
 
-    fn go_back(&mut self) {
+    fn go_back(&mut self, ctx: &egui::Context) {
+        if self.shares.go_to_host_parent(ctx) {
+            return;
+        }
+        if self.shares.close_host() {
+            self.reveal = true;
+            return;
+        }
         if self.history_index > 0 {
             self.history_index -= 1;
             self.navigate(self.history[self.history_index].clone(), false);
@@ -1057,6 +1109,9 @@ impl Explorer {
     }
 
     fn navigate(&mut self, path: PathBuf, record: bool) {
+        if self.shares.close_host() {
+            self.reveal = true;
+        }
         if self.current == path {
             self.expand_current();
             return;
@@ -1098,10 +1153,14 @@ impl Explorer {
     }
 
     fn refresh(&mut self) {
+        self.shares.invalidate_mount_status();
+        self.refresh_listings();
+    }
+
+    fn refresh_listings(&mut self) {
         self.generation += 1;
         self.cache.clear();
         self.pending.clear();
-        self.devices = filesystem::devices();
         // Runs again on the next frame.
         self.search = None;
         // The tree shrinks while it reloads: find the open folder again.
@@ -1184,6 +1243,7 @@ impl Explorer {
             Some(Ok(entries)) => Some(entries.iter().filter(|e| e.directory).cloned().collect()),
             _ => None,
         };
+        let selected = !self.shares.browsing_host() && self.current == path;
         let row = tree::show(
             ui,
             &tree::Row {
@@ -1193,10 +1253,10 @@ impl Explorer {
                 ancestors_last,
                 last,
                 open,
-                selected: self.current == path,
+                selected,
             },
         );
-        if self.current == path && self.reveal {
+        if selected && self.reveal {
             // Scrolls only as far as needed to show the open folder.
             row.response.scroll_to_me(None);
             self.reveal = false;
@@ -1285,8 +1345,15 @@ impl Explorer {
         match clicked.action {
             Some(Action::Copy(paths)) => self.copy(ctx, paths, false),
             Some(Action::Cut(paths)) => self.copy(ctx, paths, true),
-            Some(Action::Paste) => self.paste(ctx, self.clipboard.clone()),
+            Some(Action::Paste) => {
+                if !self.paste_network_entries(ctx) {
+                    self.paste(ctx, self.clipboard.clone());
+                }
+            }
             Some(Action::Delete(paths)) => self.delete(ctx, paths),
+            Some(Action::Rename(path, directory)) if self.rename.is_none() => {
+                self.rename = Some(RenameDialog::new(RenameTarget::Local { path, directory }))
+            }
             Some(Action::Zip(paths)) => {
                 self.zip = Some(ZipDialog {
                     name: fileops::zip_name(&paths, &self.current),
@@ -1298,10 +1365,9 @@ impl Explorer {
                 self.properties = Some(Properties { path, error: None })
             }
             Some(Action::Extract(path)) => self.extract(ctx, path),
-            Some(Action::Rename(path)) => self.item_dialog = Some(ItemDialog::rename(path)),
-            Some(Action::Create(kind)) => self.item_dialog = Some(ItemDialog::new(kind)),
+            Some(Action::Create(kind)) => self.create_dialog = Some(CreateDialog::new(kind)),
             Some(Action::Favorite(path, favorite)) => self.set_favorite(&path, favorite),
-            None => {}
+            Some(Action::Rename(..)) | None => {}
         }
         if let Some(path) = clicked.navigate {
             self.navigate(path, true);
@@ -1316,34 +1382,72 @@ impl Explorer {
     fn copy(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>, cut: bool) {
         let text: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
         ctx.copy_text(text.join("\n"));
+        self.shares.clear_network_clipboard();
         self.clipboard = paths;
         self.cut = cut;
     }
 
-    /// Copies `sources` into the open folder, in the background; moves them
-    /// if they are what was cut, after which the clipboard is empty.
+    fn paste_network_entries(&mut self, ctx: &egui::Context) -> bool {
+        self.shares
+            .copy_to_local(ctx, self.current.clone(), &mut self.transfers)
+    }
+
+    /// Copies sources into the open folder, or moves an internal cut.
     fn paste(&mut self, ctx: &egui::Context, sources: Vec<PathBuf>) {
         if sources.is_empty() {
             return;
         }
-        let dir = self.current.clone();
-        let what = match &sources[..] {
-            [one] => format!(
-                "\"{}\"",
-                one.file_name().unwrap_or_default().to_string_lossy()
-            ),
-            many => format!("{} items", many.len()),
-        };
-        if self.cut && sources == self.clipboard {
+        let directory = self.current.clone();
+        let move_items = self.cut && sources == self.clipboard;
+        if move_items {
             self.clipboard.clear();
             self.cut = false;
-            self.start_job(ctx, format!("Moving {what}…"), move || {
-                fileops::move_into(&sources, &dir)
-            });
+        }
+        let kind = if move_items {
+            transfers::Kind::Move
         } else {
-            self.start_job(ctx, format!("Pasting {what}…"), move || {
-                fileops::copy_into(&sources, &dir)
-            });
+            transfers::Kind::Copy
+        };
+        self.transfers.start(
+            ctx,
+            kind,
+            fileops::transfer_source(&sources),
+            transfers::Destination::Local(directory.clone()),
+            sources.len(),
+            move |progress| {
+                if move_items {
+                    fileops::move_into(&sources, &directory, progress)
+                } else {
+                    fileops::copy_into(&sources, &directory, progress)
+                }
+            },
+        );
+    }
+
+    fn poll_transfers(&mut self, ctx: &egui::Context) {
+        for finished in self.transfers.poll() {
+            if matches!(finished.kind, transfers::Kind::Open) {
+                // Never run a downloaded file as a program: open it.
+                for path in finished.paths.iter().flatten() {
+                    self.launch_file(ctx, path, false);
+                }
+                continue;
+            }
+            match finished.destination {
+                transfers::Destination::Local(directory) => {
+                    self.refresh_listings();
+                    if !self.shares.browsing_host()
+                        && self.current == directory
+                        && let Some(paths) = finished.paths
+                    {
+                        self.selected = Selection::of(paths);
+                    }
+                }
+                transfers::Destination::Smb(url) => {
+                    self.shares.refresh_transferred_folder(&url, ctx);
+                }
+                transfers::Destination::DefaultApp => {}
+            }
         }
     }
 
@@ -1406,10 +1510,10 @@ impl Explorer {
         }
     }
 
-    /// Ctrl+X, Ctrl+C, Ctrl+V, F2 and Delete in the file list (not while typing
+    /// Ctrl+X, Ctrl+C, Ctrl+V and Delete in the file list (not while typing
     /// in a field).
-    fn file_list_keys(&mut self, ctx: &egui::Context) {
-        if ctx.egui_wants_keyboard_input() {
+    fn clipboard_keys(&mut self, ctx: &egui::Context) {
+        if self.shares.browsing_host() || ctx.egui_wants_keyboard_input() {
             return;
         }
         let events = ctx.input(|i| i.events.clone());
@@ -1419,17 +1523,6 @@ impl Explorer {
                     let paths = self.selected.paths().to_vec();
                     if !paths.is_empty() {
                         self.copy(ctx, paths, event == egui::Event::Cut);
-                    }
-                }
-                egui::Event::Key {
-                    key: egui::Key::F2,
-                    pressed: true,
-                    repeat: false,
-                    modifiers: egui::Modifiers::NONE,
-                    ..
-                } => {
-                    if let [path] = self.selected.paths() {
-                        self.item_dialog = Some(ItemDialog::rename(path.clone()));
                     }
                 }
                 egui::Event::Key {
@@ -1443,6 +1536,9 @@ impl Explorer {
                     }
                 }
                 // Files copied here, or in another file manager.
+                egui::Event::Paste(text) if self.shares.clipboard_matches(&text) => {
+                    self.paste_network_entries(ctx);
+                }
                 egui::Event::Paste(text) => self.paste(ctx, fileops::paths_in(&text)),
                 _ => {}
             }
@@ -1452,12 +1548,15 @@ impl Explorer {
     /// Runs a program (in its own folder), or opens any other file with its
     /// default application. Failures show in the status bar.
     fn open_file(&mut self, ctx: &egui::Context, path: &Path) {
+        self.launch_file(ctx, path, filesystem::is_program(path));
+    }
+
+    fn launch_file(&mut self, ctx: &egui::Context, path: &Path, program: bool) {
         let name = path
             .file_name()
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
-        let program = filesystem::is_program(path);
         let mut command = if program {
             let mut command = std::process::Command::new(path);
             if let Some(dir) = path.parent() {
@@ -1511,6 +1610,10 @@ impl Explorer {
 }
 
 impl eframe::App for Explorer {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        network::remove_opened_copies();
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         while let Ok(loaded) = self.rx.try_recv() {
             if loaded.generation == self.generation {
@@ -1520,42 +1623,87 @@ impl eframe::App for Explorer {
         }
         let ctx = ui.ctx().clone();
         if ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Extra1)) {
-            self.go_back();
+            self.go_back(&ctx);
         }
-        self.request(&self.current.clone(), &ctx);
         self.poll_update(&ctx);
+        for result in self.shares.poll(&ctx) {
+            match result {
+                Ok(network::ShareChange::Opened(path)) => {
+                    self.refresh();
+                    self.navigate(path, true);
+                }
+                Ok(network::ShareChange::Unmounted {
+                    folder,
+                    saved_folder,
+                }) => {
+                    self.refresh();
+                    if self.current.starts_with(&folder) || self.current.starts_with(&saved_folder)
+                    {
+                        let parent = folder.parent().unwrap_or(&self.home).to_path_buf();
+                        self.navigate(parent, true);
+                    }
+                }
+                Err(error) => self.error = Some(("Network share", error)),
+            }
+        }
+        self.shares.windows(&ctx);
         self.error_window(&ctx);
-        self.item_dialog_window(&ctx);
+        self.create_dialog_window(&ctx);
         self.zip_window(&ctx);
         self.usage_window(&ctx);
         self.properties_window(&ctx);
         self.picker_window(&ctx);
         icons::load(&ctx);
         self.poll_jobs();
-        self.file_list_keys(&ctx);
-        if ctx.input_mut(|i| {
-            i.consume_key(
-                egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
-                egui::Key::N,
-            )
-        }) {
-            self.item_dialog = Some(ItemDialog::new(NewItem::Folder));
-        } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::N)) {
-            self.item_dialog = Some(ItemDialog::new(NewItem::File));
+        self.poll_transfers(&ctx);
+        if self.rename.is_none() {
+            self.clipboard_keys(&ctx);
         }
-        if ctx.input(|i| i.key_pressed(egui::Key::F5)) {
+        if !self.shares.browsing_host() && self.rename.is_none() {
+            if ctx.input_mut(|i| {
+                i.consume_key(
+                    egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                    egui::Key::N,
+                )
+            }) {
+                self.create_dialog = Some(CreateDialog::new(NewItem::Folder));
+            } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::N)) {
+                self.create_dialog = Some(CreateDialog::new(NewItem::File));
+            }
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::F5)) && !self.shares.refresh_host(&ctx) {
             self.refresh();
         }
-        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::H)) {
+        if !self.shares.browsing_host()
+            && ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::H))
+        {
             self.hidden = !self.hidden;
             self.refresh();
         }
+        if let Some(devices) = self.shares.poll_mounts(&ctx)
+            && devices != self.devices
+        {
+            self.devices = devices;
+            self.refresh_listings();
+        }
+        self.request(&self.current.clone(), &ctx);
         egui::Panel::top("toolbar").show(ui, |ui| {
             ui.add_space(6.);
             ui.horizontal(|ui| {
                 self.navigation_buttons(ui);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     self.right_buttons(ui);
+                    if let Some(url) = self.shares.host_location() {
+                        let location = ui.add(
+                            egui::TextEdit::singleline(&mut url.as_str())
+                                .desired_width(ui.available_width())
+                                .margin(egui::vec2(8., 6.)),
+                        );
+                        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::L)) {
+                            location.request_focus();
+                        }
+                        return;
+                    }
                     let search = style::search_field(
                         ui,
                         &mut self.search_text,
@@ -1595,10 +1743,14 @@ impl eframe::App for Explorer {
             });
             ui.add_space(6.);
         });
-        self.update_search(&ctx);
+        if !self.shares.browsing_host() {
+            self.update_search(&ctx);
+        }
         egui::Panel::bottom("status").show(ui, |ui| {
             ui.horizontal(|ui| {
-                if let Some(search) = &self.search {
+                if !self.shares.browsing_host()
+                    && let Some(search) = &self.search
+                {
                     let count = search.results.len();
                     ui.weak(match count {
                         1 => "1 match".to_string(),
@@ -1610,13 +1762,16 @@ impl eframe::App for Explorer {
                         ui.spinner();
                         ui.weak("Searching…");
                     }
-                } else if let Some(Ok(entries)) = self.cache.get(&self.current) {
+                } else if !self.shares.browsing_host()
+                    && let Some(Ok(entries)) = self.cache.get(&self.current)
+                {
                     let folders = entries.iter().filter(|e| e.directory).count();
                     ui.weak(format!(
                         "{folders} folders · {} files",
                         entries.len() - folders
                     ));
                 }
+                self.transfers.status_button(ui);
                 for (label, _) in &self.jobs {
                     ui.spinner();
                     ui.weak(label);
@@ -1653,6 +1808,12 @@ impl eframe::App for Explorer {
                             let kind = tree::Kind::Folder(self.folder_icons.get(&path));
                             self.favorite(ui, &path, &label, kind);
                         }
+                        if self.shares.has_saved_locations() {
+                            ui.add_space(16.);
+                            if let Err(error) = self.shares.sidebar(ui) {
+                                self.error = Some(("Network share", error));
+                            }
+                        }
                         ui.add_space(16.);
                         tree::heading(ui, "DEVICES");
                         for device in self.devices.clone() {
@@ -1662,6 +1823,23 @@ impl eframe::App for Explorer {
                     });
             });
         egui::CentralPanel::default().show(ui, |ui| {
+            if self.shares.browsing_host() {
+                let local_clipboard = if self.cut { &[][..] } else { &self.clipboard };
+                match self
+                    .shares
+                    .host_pane(ui, local_clipboard, &mut self.transfers)
+                {
+                    Some(network::HostPaneChange::Copied) => {
+                        self.clipboard.clear();
+                        self.cut = false;
+                    }
+                    Some(network::HostPaneChange::Rename(entry)) if self.rename.is_none() => {
+                        self.rename = Some(RenameDialog::new(RenameTarget::Smb(entry)));
+                    }
+                    _ => {}
+                }
+                return;
+            }
             // The folder's path is in the location bar: no heading here.
             ui.add_space(4.);
             if let Some(search) = &self.search {
@@ -1682,7 +1860,7 @@ impl eframe::App for Explorer {
                     &search.results,
                     &self.selected,
                     Some(&search.dir),
-                    !self.clipboard.is_empty(),
+                    !self.clipboard.is_empty() || self.shares.has_copied_entries(),
                     &self.folder_icons,
                     &self.favorites,
                 );
@@ -1711,7 +1889,7 @@ impl eframe::App for Explorer {
                         &entries,
                         &self.selected,
                         None,
-                        !self.clipboard.is_empty(),
+                        !self.clipboard.is_empty() || self.shares.has_copied_entries(),
                         &self.folder_icons,
                         &self.favorites,
                     );
@@ -1719,6 +1897,11 @@ impl eframe::App for Explorer {
                 }
             }
         });
+        if let Some(show) = self.transfers.window(&ctx) {
+            self.navigate(show.directory, true);
+            self.selected = Selection::of(show.paths);
+        }
+        self.rename_window(&ctx);
     }
 }
 
@@ -1732,18 +1915,18 @@ struct TableClick {
     action: Option<Action>,
 }
 
-/// A context menu choice.
+/// A file list command from the context menu or keyboard.
 enum Action {
     Copy(Vec<PathBuf>),
     Cut(Vec<PathBuf>),
     Paste,
     Delete(Vec<PathBuf>),
+    Rename(PathBuf, bool),
     /// Ask for a zip file name, then pack these into it.
     Zip(Vec<PathBuf>),
     Properties(PathBuf),
     Extract(PathBuf),
     Create(NewItem),
-    Rename(PathBuf),
     /// Add the folder to the favorites (true) or remove it (false).
     Favorite(PathBuf, bool),
 }
@@ -1791,10 +1974,6 @@ fn entry_menu(
         ui.close();
     }
     paste_button(ui, can_paste, clicked);
-    if menu_item(ui, style::RENAME, "Rename", "F2").clicked() {
-        clicked.action = Some(Action::Rename(path()));
-        ui.close();
-    }
     // Home and Downloads are always favorites.
     if entry.directory && !favorites.is_fixed(&entry.path) {
         ui.separator();
@@ -1823,6 +2002,10 @@ fn entry_menu(
         ui.close();
     }
     ui.separator();
+    if rename::menu_item(ui).clicked() {
+        clicked.action = Some(Action::Rename(path(), entry.directory));
+        ui.close();
+    }
     if menu_item(ui, style::DELETE, "Delete", "Del")
         .on_hover_text("Move to the trash")
         .clicked()
@@ -1904,6 +2087,10 @@ fn file_table(
     }
     // In list order, for Shift+click ranges.
     let list: Vec<PathBuf> = entries.iter().map(|e| e.path.clone()).collect();
+    if let Some(index) = rename::shortcut(ui.ctx(), selected, &list) {
+        let entry = &entries[index];
+        clicked.action = Some(Action::Rename(entry.path.clone(), entry.directory));
+    }
     let (ctrl, shift) = ui.input(|i| (i.modifiers.command, i.modifiers.shift));
     background.context_menu(|ui| {
         ui.set_min_width(220.);
@@ -1917,16 +2104,78 @@ fn file_table(
             ui.close();
         }
     });
+    entry_table(ui, id, root.is_some()).body(|body| {
+        body.rows(28., entries.len(), |mut row| {
+            let entry = &entries[row.index()];
+            row.set_selected(selected.contains(&entry.path));
+            row.col(|ui| {
+                let kind = if entry.directory {
+                    tree::Kind::Folder(folder_icons.get(&entry.path))
+                } else {
+                    tree::Kind::File(tree::FileType::of(&entry.path))
+                };
+                entry_name_cell(ui, &entry.name, kind)
+                    .on_hover_text(entry.path.display().to_string());
+            });
+            if let Some(root) = root {
+                row.col(|ui| {
+                    let folder = entry
+                        .path
+                        .parent()
+                        .and_then(|p| p.strip_prefix(root).ok())
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .map(|p| format!("./{}", p.display()))
+                        .unwrap_or_else(|| ".".into());
+                    secondary(ui, folder);
+                });
+            }
+            entry_details_cells(&mut row, entry.size, &entry.kind, entry.modified);
+            let response = row.response();
+            // Right-clicking one of several selected entries keeps them
+            // all; any other entry is selected alone.
+            let several = selected.len() > 1 && selected.contains(&entry.path);
+            if response.secondary_clicked() && !several {
+                clicked.selection = Some(Selection::only(entry.path.clone()));
+            }
+            response.context_menu(|ui| {
+                if several {
+                    selection_menu(ui, selected.paths(), &mut clicked)
+                } else {
+                    entry_menu(ui, entry, can_paste, favorites, &mut clicked)
+                }
+            });
+            if response.clicked() {
+                let mut selection = selected.clone();
+                if ctrl {
+                    selection.toggle(&entry.path);
+                } else if shift {
+                    selection.extend_to(&list, &entry.path);
+                } else {
+                    selection = Selection::only(entry.path.clone());
+                    if entry.directory {
+                        clicked.navigate = Some(entry.path.clone());
+                    }
+                }
+                clicked.selection = Some(selection);
+            }
+            if response.double_clicked() && !entry.directory {
+                clicked.open = Some(entry.path.clone());
+            }
+        });
+    });
+    clicked
+}
+
+fn entry_table<'a>(ui: &'a mut egui::Ui, id: &str, show_folder: bool) -> egui_extras::Table<'a> {
     // Rows are clicked as a whole: no text selection, and so no text cursor,
     // on their labels.
     ui.style_mut().interaction.selectable_labels = false;
     let mut columns = vec![("Name", false)];
-    if root.is_some() {
+    if show_folder {
         columns.push(("Folder", false));
     }
     columns.extend([("Size", true), ("Type", false), ("Last modified", true)]);
-    // One fixed id: the column widths are the same in every folder, and are
-    // saved with the window state on exit.
+    // A fixed ID keeps column widths consistent across directories.
     let mut table = TableBuilder::new(ui)
         .id_salt(id)
         .sense(egui::Sense::click())
@@ -1934,7 +2183,7 @@ fn file_table(
         .resizable(true)
         .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
         .column(Column::remainder().at_least(180.));
-    if root.is_some() {
+    if show_folder {
         table = table.column(Column::initial(220.).at_least(80.).clip(true));
     }
     table
@@ -1952,89 +2201,35 @@ fn file_table(
                 });
             }
         })
-        .body(|body| {
-            body.rows(28., entries.len(), |mut row| {
-                let entry = &entries[row.index()];
-                row.set_selected(selected.contains(&entry.path));
-                row.col(|ui| {
-                    ui.add_space(2.);
-                    tree::icon(
-                        ui,
-                        if entry.directory {
-                            tree::Kind::Folder(folder_icons.get(&entry.path))
-                        } else {
-                            tree::Kind::File(tree::FileType::of(&entry.path))
-                        },
-                    );
-                    ui.add_space(4.);
-                    ui.label(&entry.name)
-                        .on_hover_text(entry.path.display().to_string());
-                });
-                if let Some(root) = root {
-                    row.col(|ui| {
-                        let folder = entry
-                            .path
-                            .parent()
-                            .and_then(|p| p.strip_prefix(root).ok())
-                            .filter(|p| !p.as_os_str().is_empty())
-                            .map(|p| format!("./{}", p.display()))
-                            .unwrap_or_else(|| ".".into());
-                        secondary(ui, folder);
-                    });
-                }
-                row.col(|ui| {
-                    number(ui, filesystem::size_label(entry.size));
-                });
-                row.col(|ui| {
-                    secondary(ui, &entry.kind);
-                });
-                row.col(|ui| {
-                    number(
-                        ui,
-                        entry
-                            .modified
-                            .map(|time| {
-                                DateTime::<Local>::from(time)
-                                    .format("%Y-%m-%d %H:%M")
-                                    .to_string()
-                            })
-                            .unwrap_or_else(|| "—".into()),
-                    );
-                });
-                let response = row.response();
-                // Right-clicking one of several selected entries keeps them
-                // all; any other entry is selected alone.
-                let several = selected.len() > 1 && selected.contains(&entry.path);
-                if response.secondary_clicked() && !several {
-                    clicked.selection = Some(Selection::only(entry.path.clone()));
-                }
-                response.context_menu(|ui| {
-                    if several {
-                        selection_menu(ui, selected.paths(), &mut clicked)
-                    } else {
-                        entry_menu(ui, entry, can_paste, favorites, &mut clicked)
-                    }
-                });
-                if response.clicked() {
-                    let mut selection = selected.clone();
-                    if ctrl {
-                        selection.toggle(&entry.path);
-                    } else if shift {
-                        selection.extend_to(&list, &entry.path);
-                    } else {
-                        selection = Selection::only(entry.path.clone());
-                        if entry.directory {
-                            clicked.navigate = Some(entry.path.clone());
-                        }
-                    }
-                    clicked.selection = Some(selection);
-                }
-                if response.double_clicked() && !entry.directory {
-                    clicked.open = Some(entry.path.clone());
-                }
-            });
-        });
-    clicked
+}
+
+fn entry_name_cell(ui: &mut egui::Ui, name: &str, kind: tree::Kind) -> egui::Response {
+    ui.add_space(2.);
+    tree::icon(ui, kind);
+    ui.add_space(4.);
+    ui.label(name)
+}
+
+fn entry_details_cells(
+    row: &mut egui_extras::TableRow<'_, '_>,
+    size: Option<u64>,
+    kind: &str,
+    modified: Option<std::time::SystemTime>,
+) {
+    row.col(|ui| number(ui, filesystem::size_label(size)));
+    row.col(|ui| secondary(ui, kind));
+    row.col(|ui| {
+        number(
+            ui,
+            modified
+                .map(|time| {
+                    DateTime::<Local>::from(time)
+                        .format("%Y-%m-%d %H:%M")
+                        .to_string()
+                })
+                .unwrap_or_else(|| "—".into()),
+        );
+    });
 }
 
 /// 1234567 → "1,234,567".
@@ -2150,6 +2345,7 @@ fn main() -> eframe::Result {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn navigation_expands_ancestors_and_handles_history_branches() {
         let mut app = Explorer::new();
@@ -2157,9 +2353,9 @@ mod tests {
         for path in ["/", "/tmp", "/tmp/parent", "/tmp/parent/child"] {
             assert!(app.expanded.contains(Path::new(path)));
         }
-        app.go_back();
+        app.go_back(&egui::Context::default());
         assert_eq!(app.current, app.home);
-        app.go_back();
+        app.go_back(&egui::Context::default());
         assert_eq!(app.history_index, 0);
         app.navigate(PathBuf::from("/var"), true);
         assert_eq!(app.history.len(), 2);
