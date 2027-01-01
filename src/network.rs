@@ -594,7 +594,7 @@ impl Shares {
                         if row.clicked() {
                             connect = Some(share.clone());
                         }
-                        row.context_menu(|ui| {
+                        crate::style::context_menu(&row, |ui| {
                             if ui
                                 .add_enabled(mounted, egui::Button::new("Unmount"))
                                 .clicked()

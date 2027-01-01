@@ -20,7 +20,7 @@ iksplorer is a two-pane file manager for Linux. Browse folders and drives in the
 - View file details, edit permissions, and customize folder icons.
 - Open a terminal in the current folder and use shortcuts for common actions.
 - Choose a light or dark theme, or follow your system setting.
-- Install for your user account and optionally check for updates.
+- Install for your user account, then use **Settings → Check for updates now** or enable daily checks.
 
 ## File transfers
 

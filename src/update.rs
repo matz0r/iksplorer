@@ -1,6 +1,5 @@
-//! Update of the installed copy from GitHub releases. Checking is off until
-//! the user turns on **Check for updates** in the Settings menu; then the
-//! installed copy looks up the latest release tag at start, at most once per
+//! The installed copy can check GitHub releases on demand in Settings.
+//! With daily checks enabled it also checks at startup, at most once per
 //! `CHECK_INTERVAL`. The **Update** button downloads that release, unpacks
 //! the binary to a temporary folder, runs it with `--install` and continues in
 //! the installed copy, like the Install button.
@@ -24,10 +23,19 @@ const ARCHIVE: &str = "tar.gz";
 const BINARY: &str = "iksplorer";
 
 pub enum Msg {
-    /// GitHub answered: the latest release, if it is newer than this program
-    Checked(Option<semver::Version>),
+    /// The latest release if newer, or an error if the check failed.
+    Checked(Result<Option<semver::Version>, String>),
     /// The update was installed and the new copy has started
     Installed,
+    Failed(String),
+}
+
+/// Check feedback for this session, independent of the daily preference.
+#[derive(Default, Debug, PartialEq)]
+pub enum CheckStatus {
+    #[default]
+    Idle,
+    Checked,
     Failed(String),
 }
 
@@ -41,6 +49,7 @@ pub struct Settings {
     pub last_check: u64,
     /// Newest release found by the last check, if newer than that program
     pub latest: Option<semver::Version>,
+    pub status: CheckStatus,
 }
 
 const KEYS: [&str; 3] = ["update-check", "update-last-check", "update-latest"];
@@ -81,6 +90,7 @@ impl Settings {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(0),
             latest: value(text, "update-latest").and_then(|v| semver::Version::parse(v).ok()),
+            ..Self::default()
         }
     }
 
@@ -115,9 +125,16 @@ impl Settings {
         }
     }
 
+    /// With daily checks off, only show a result requested in this session.
+    pub fn has_result(&self) -> bool {
+        self.status == CheckStatus::Checked || (self.check && self.last_check > 0)
+    }
+
     /// The release the Update button offers
     pub fn offered(&self) -> Option<&semver::Version> {
-        self.latest.as_ref().filter(|v| self.check && is_newer(v))
+        self.latest
+            .as_ref()
+            .filter(|v| self.has_result() && is_newer(v))
     }
 }
 
@@ -140,20 +157,15 @@ pub fn due(last: u64, now: u64) -> bool {
     now < last || now - last >= CHECK_INTERVAL.as_secs()
 }
 
-/// Looks for a newer release in the background. Reports nothing when GitHub
-/// can't be reached; offline use is normal and the next start tries again.
+/// Looks for a newer release in the background.
 pub fn check(ctx: &egui::Context) -> Receiver<Msg> {
     let (tx, rx) = mpsc::channel();
     let ctx = ctx.clone();
     std::thread::spawn(move || {
         remove_leftovers();
-        match latest() {
-            Ok(latest) => {
-                let _ = tx.send(Msg::Checked(is_newer(&latest).then_some(latest)));
-                ctx.request_repaint();
-            }
-            Err(e) => eprintln!("iksplorer: update check failed: {e}"),
-        }
+        let result = latest().map(|version| is_newer(&version).then_some(version));
+        let _ = tx.send(Msg::Checked(result));
+        ctx.request_repaint();
     });
     rx
 }
@@ -369,11 +381,39 @@ mod tests {
     }
 
     #[test]
+    fn manual_check_offers_update_without_enabling_daily_checks() {
+        let version = semver::Version::new(99, 0, 0);
+        let settings = Settings {
+            last_check: 1_700_000_000,
+            latest: Some(version.clone()),
+            status: CheckStatus::Checked,
+            ..Settings::default()
+        };
+        assert_eq!(settings.offered(), Some(&version));
+        let next_start = Settings::parse(&settings.lines().join("\n"));
+        assert!(!next_start.check);
+        assert!(!next_start.has_result());
+        assert_eq!(next_start.offered(), None);
+    }
+
+    #[test]
+    fn manual_check_can_report_up_to_date() {
+        let mut settings = Settings::default();
+        assert!(!settings.has_result());
+        settings.status = CheckStatus::Checked;
+        assert!(settings.has_result());
+        assert_eq!(settings.offered(), None);
+        settings.status = CheckStatus::Failed("offline".into());
+        assert!(!settings.has_result());
+    }
+
+    #[test]
     fn settings_round_trip() {
         let settings = Settings {
             check: true,
             last_check: 1_700_000_000,
             latest: Some(semver::Version::new(9, 1, 0)),
+            ..Settings::default()
         };
         assert_eq!(Settings::parse(&settings.lines().join("\n")), settings);
         assert_eq!(Settings::parse(""), Settings::default());
@@ -387,6 +427,7 @@ mod tests {
                 check: true,
                 last_check: 1_700_000_000,
                 latest: Some(semver::Version::new(0, 1, 2)),
+                ..Settings::default()
             }
         );
     }

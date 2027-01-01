@@ -325,6 +325,20 @@ pub fn toggle_button(
     response.on_hover_text(tooltip)
 }
 
+pub fn menu_style(style: &mut egui::Style) {
+    egui::containers::menu::menu_style(style);
+    // Move five points on each side inside the highlight, keeping the menu
+    // width and the positions of icons and shortcuts unchanged.
+    style.spacing.menu_margin = egui::Margin::symmetric(5, 10);
+    style.spacing.button_padding.x += 5.;
+}
+
+pub fn context_menu(response: &egui::Response, contents: impl FnOnce(&mut Ui)) {
+    egui::Popup::context_menu(response)
+        .style(menu_style)
+        .show(contents);
+}
+
 /// An icon with a label, e.g. for menu entries.
 pub fn icon_and_text(
     ui: &Ui,

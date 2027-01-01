@@ -365,11 +365,13 @@ impl Explorer {
         };
         self.update_rx = None;
         match msg {
-            Msg::Checked(latest) => {
+            Msg::Checked(Ok(latest)) => {
+                self.update.status = update::CheckStatus::Checked;
                 self.update.last_check = update::now();
                 self.update.latest = latest;
                 self.update.save();
             }
+            Msg::Checked(Err(error)) => self.update.status = update::CheckStatus::Failed(error),
             // The installed copy opens its own window.
             Msg::Installed => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             Msg::Failed(e) => {
@@ -384,12 +386,15 @@ impl Explorer {
     fn right_buttons(&mut self, ui: &mut egui::Ui) {
         let settings = style::icon_button(ui, style::SETTINGS, true, "Settings");
         egui::Popup::menu(&settings)
+            .style(style::menu_style)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| self.settings_menu(ui));
         if self.updating {
             ui.weak("Updating…");
             ui.spinner();
-        } else if let Some(version) = self.update.offered().cloned() {
+        } else if self.update_rx.is_none()
+            && let Some(version) = self.update.offered().cloned()
+        {
             let button = style::icon_and_text(ui, style::UPDATE, &format!("Update to {version}"));
             if ui
                 .add(button.selected(true))
@@ -464,31 +469,43 @@ impl Explorer {
         ui.weak(format!("iksplorer {}", env!("CARGO_PKG_VERSION")));
     }
 
-    /// "Check for updates" switch and its status (installed copy only).
+    /// Daily and one-time checks share the same background job.
     fn update_settings(&mut self, ui: &mut egui::Ui) {
         let changed = ui
-            .checkbox(&mut self.update.check, "Check for updates once a day")
+            .add_enabled(
+                !self.updating,
+                egui::Checkbox::new(&mut self.update.check, "Check for updates once a day"),
+            )
             .on_hover_text(
                 "Looks for a new version on GitHub when iksplorer starts. \
                  Nothing is installed without your click.",
             )
             .changed();
         if changed {
+            self.update.status = update::CheckStatus::Idle;
             self.update.save();
-            // Turning it on checks right away; off cancels a running check.
-            self.update_rx = (self.update.check && !self.updating).then(|| update::check(ui.ctx()));
+            if !self.update.check {
+                self.update_rx = None;
+            }
         }
-        if !self.update.check || self.updating {
-            return;
+        let button = style::icon_and_text(ui, style::REFRESH, "Check for updates now");
+        let manual = ui.add_enabled(self.update_rx.is_none(), button).clicked();
+        if manual || (changed && self.update.check && self.update_rx.is_none()) {
+            self.update_rx = Some(update::check(ui.ctx()));
         }
-        if self.update_rx.is_some() {
+        if self.updating {
+            ui.weak("Updating…");
+        } else if self.update_rx.is_some() {
             ui.horizontal(|ui| {
                 ui.spinner();
                 ui.weak("Checking…");
             });
+        } else if let update::CheckStatus::Failed(error) = &self.update.status {
+            ui.colored_label(ui.visuals().error_fg_color, "Update check failed.")
+                .on_hover_text(error);
         } else if let Some(version) = self.update.offered() {
             ui.label(format!("Version {version} is available."));
-        } else if self.update.last_check > 0 {
+        } else if self.update.has_result() {
             ui.weak("iksplorer is up to date.");
         }
     }
@@ -1192,8 +1209,7 @@ impl Explorer {
         let mut remove = false;
         let response = row.response.on_hover_text(path.display().to_string());
         if !self.favorites.is_fixed(path) {
-            response.context_menu(|ui| {
-                ui.set_min_width(220.);
+            file_context_menu(&response, |ui| {
                 if menu_item(ui, style::UNFAVORITE, "Remove from favorites", "").clicked() {
                     remove = true;
                     ui.close();
@@ -1931,6 +1947,13 @@ enum Action {
     Favorite(PathBuf, bool),
 }
 
+fn file_context_menu(response: &egui::Response, contents: impl FnOnce(&mut egui::Ui)) {
+    style::context_menu(response, |ui| {
+        ui.set_min_width(230.);
+        contents(ui);
+    });
+}
+
 /// A context menu entry with an icon and, if given, its shortcut.
 fn menu_item(
     ui: &mut egui::Ui,
@@ -1949,7 +1972,6 @@ fn entry_menu(
     favorites: &config::Favorites,
     clicked: &mut TableClick,
 ) {
-    ui.set_min_width(220.);
     let path = || entry.path.clone();
     let (icon, label) = if entry.kind == "Program" {
         (style::RUN, "Run")
@@ -2022,7 +2044,6 @@ fn entry_menu(
 
 /// The context menu of several selected entries.
 fn selection_menu(ui: &mut egui::Ui, paths: &[PathBuf], clicked: &mut TableClick) {
-    ui.set_min_width(220.);
     ui.weak(format!("{} items", paths.len()));
     ui.separator();
     if menu_item(ui, style::CUT, "Cut", "Ctrl+X").clicked() {
@@ -2092,8 +2113,7 @@ fn file_table(
         clicked.action = Some(Action::Rename(entry.path.clone(), entry.directory));
     }
     let (ctrl, shift) = ui.input(|i| (i.modifiers.command, i.modifiers.shift));
-    background.context_menu(|ui| {
-        ui.set_min_width(220.);
+    file_context_menu(&background, |ui| {
         paste_button(ui, can_paste, &mut clicked);
         if menu_item(ui, style::NEW_FOLDER, "New folder", "Ctrl+Shift+N").clicked() {
             clicked.action = Some(Action::Create(NewItem::Folder));
@@ -2137,7 +2157,7 @@ fn file_table(
             if response.secondary_clicked() && !several {
                 clicked.selection = Some(Selection::only(entry.path.clone()));
             }
-            response.context_menu(|ui| {
+            file_context_menu(&response, |ui| {
                 if several {
                     selection_menu(ui, selected.paths(), &mut clicked)
                 } else {

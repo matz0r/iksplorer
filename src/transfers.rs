@@ -723,13 +723,13 @@ fn transfer_card(ui: &mut egui::Ui, job: &Job) -> Option<CardAction> {
                     failure: Some(Failure::Error(error)),
                     ..
                 } => {
-                    ui.colored_label(ui.visuals().error_fg_color, error)
-                        .context_menu(|ui| {
-                            if ui.button("Copy message").clicked() {
-                                ui.ctx().copy_text(error.clone());
-                                ui.close();
-                            }
-                        });
+                    let message = ui.colored_label(ui.visuals().error_fg_color, error);
+                    crate::style::context_menu(&message, |ui| {
+                        if ui.button("Copy message").clicked() {
+                            ui.ctx().copy_text(error.clone());
+                            ui.close();
+                        }
+                    });
                 }
             }
         });

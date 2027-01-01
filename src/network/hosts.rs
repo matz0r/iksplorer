@@ -609,7 +609,7 @@ impl Hosts {
                             ui.ctx(),
                         ));
                     }
-                    response.context_menu(|ui| {
+                    crate::style::context_menu(&response, |ui| {
                         if ui.button("Edit…").clicked() {
                             self.editor = Some(EditHost {
                                 index: Some(index),
@@ -700,7 +700,7 @@ impl Hosts {
                         browser.selected = Selection::default();
                     }
                     if !at_host {
-                        background.context_menu(|ui| {
+                        crate::style::context_menu(&background, |ui| {
                             let paste =
                                 crate::style::icon_and_text(ui, crate::style::PASTE, "Paste");
                             if ui.add_enabled(can_paste, paste).clicked() {
@@ -791,7 +791,7 @@ impl Hosts {
                             if response.double_clicked() && !entry.directory && !ctrl && !shift {
                                 action = Some(RowAction::Open(index));
                             }
-                            response.context_menu(|ui| {
+                            crate::style::context_menu(&response, |ui| {
                                 if crate::menu_item(ui, crate::style::OPEN, "Open", "").clicked() {
                                     action = Some(RowAction::Open(index));
                                     ui.close();
